@@ -1,103 +1,172 @@
 # Radium
 
-Radium e um ecossistema pessoal para radio online: PWA, backend, grelha, programas, playlists seed e base operacional para ligar mais tarde a um stream real.
+> **Jukebox colaborativa & Karaoke TV self-hosted para house parties** — lê o QR Code na televisão, pesquisa qualquer música no YouTube Music pelo telemóvel e ouve tudo na TV sem anúncios, com letras sincronizadas em tempo real.
 
-O modo principal neste momento e `party mode`: uma radio local para festas em casa, com stream via AzuraCast, PWA na rede Wi-Fi, sugestoes de musicas e um deck admin simples.
+![Radium v1.0.0](https://img.shields.io/badge/release-v1.0.0-f27730?style=flat-square)
+![Node.js](https://img.shields.io/badge/node-24%2B-191614?style=flat-square&logo=node.js&logoColor=f8f1e8)
+![Fastify](https://img.shields.io/badge/api-Fastify_5-191614?style=flat-square&logo=fastify&logoColor=f8f1e8)
+![React](https://img.shields.io/badge/web-React_19-191614?style=flat-square&logo=react&logoColor=ff9a44)
+![Self-Hosted](https://img.shields.io/badge/deploy-Self--Hosted_A53_%2F_Pi_%2F_Docker-f27730?style=flat-square)
 
-## Stack
+---
 
-- `apps/api`: Fastify + TypeScript, dados locais em JSON.
-- `apps/web`: React + Vite + TypeScript, PWA instalavel.
-- `ops`: notas para AzuraCast, reverse proxy e deploy.
+## Demo da Aplicação
 
-## Arranque local
+![Demo do Radium em funcionamento: ecossistema HomeApps, pedidos em tempo real entre telemóvel e TV, votos e modo Karaoke sincronizado](docs/media/radium-demo.gif)
 
+> **[Ver vídeo demo em HD (`radium-demo.mp4`) na Release v1.0.0](https://github.com/GuilhermeAlves-D3V/Radium/releases/tag/v1.0.0)** — inclui o fluxo completo entre TV e telemóvel em split-screen, pedidos instantâneos via SSE, votação na fila e Modo Letra / Karaoke.
+
+---
+
+## Como funciona na prática
+
+1. **Ligas a TV em `/tv`** (browser nativo da TV ou Raspberry Pi por HDMI) — aparece o palco da festa com a música atual, fila ao vivo e um **QR Code gerado localmente**.
+2. **Os convidados apontam a câmara** (ligados ao Wi-Fi da casa) e abrem `/` no telemóvel — sem apps para instalar, sem logins e sem contas.
+3. **Pesquisam e pedem com 1 toque** — catálogo completo do YouTube Music com capa e duração. Pedir uma música já na fila soma automaticamente um voto (`🔥`).
+4. **A música toca na TV sem anúncios** — streaming direto de áudio via `yt-dlp` (com fallback automático para YouTube IFrame se alguma faixa exigir).
+5. **Cantam em Modo Letra / Karaoke** — botão **`Letra`** diretamente na TV com letras sincronizadas linha-a-linha (`LRCLIB` LRC + fallback `YouTube Music`).
+
+---
+
+## Screenshots
+
+| Palco Principal da TV (`/tv`) | Modo Letra / Karaoke (`/tv`) |
+| :---: | :---: |
+| ![Ecrã Principal na TV](docs/media/tv-stage.png) | ![Modo Karaoke na TV](docs/media/tv-karaoke.png) |
+
+<p align="center">
+  <img src="docs/media/mobile-remote.png" alt="Interface mobile para convidados" width="320" />
+</p>
+
+---
+
+## Funcionalidades principais
+
+- **Pesquisa YouTube Music gratuita & sem API keys**: `youtubei.js` com cache de pesquisa e importação de playlists do YouTube/YouTube Music como música de fundo quando a fila esvazia.
+- **Autoplay inteligente**: se a fila e a playlist de fundo estiverem vazias, o Radium escolhe automaticamente faixas relacionadas para a música nunca parar.
+- **Streaming de áudio direto sem anúncios (`/api/stream/:videoId`)**: proxy Fastify com suporte a `Range` (`206 Partial Content`), renovação automática de URLs expirados e fallback instantâneo para YouTube IFrame.
+- **Modo Letra / Karaoke sincronizado (`/api/lyrics`)**: parser LRC (`[mm:ss.xx]`) alimentado pelo [LRCLIB](https://lrclib.net/) com scroll automático centrado na frase ativa e fallback para letras do YouTube Music.
+- **Tempo real via SSE (`/api/events`)**: qualquer pedido, voto `🔥`, remoção ou skip atualiza todos os telemóveis e a TV no mesmo instante.
+- **Controlo certo no sítio certo**: telemóveis pesquisam, pedem, votam e gerem a fila (sem poder passar à frente ou pausar a festa); play/pause/skip/karaoke vivem na TV.
+- **QR Code offline**: gerado em alta definição no próprio browser com o IP local da rede Wi-Fi detetado automaticamente.
+
+---
+
+## Ecossistema HomeApps
+
+O **Radium** faz parte do meu ecossistema pessoal de **HomeApps** self-hosted — aplicações leves construídas para correr 24/7 em hardware reaproveitado dentro da rede de casa (Wi-Fi + Tailscale), sem dependências de cloud nem subscrições:
+
+```mermaid
+flowchart LR
+  subgraph A53["Samsung Galaxy A53 5G (Termux ARM64 · PM2)"]
+    STATUS["a53-status (:3000)<br/>Monitorização do servidor"]
+    DROP["a53-drop (:3001)<br/>Partilha LAN de ficheiros"]
+    RADIUM["Radium (:4100)<br/>API Fastify · PWA · Stream · Lyrics"]
+  end
+
+  subgraph PI["Raspberry Pi 4B"]
+    CASA["CasaApp (Go + React)<br/>IoT familiar & câmaras"]
+  end
+
+  TV["TV Hisense VIDAA OS<br/>Ecrã /tv + Colunas da Sala"]
+  GUESTS["Telemóveis no Wi-Fi<br/>QR Code → /"]
+
+  RADIUM -->|"Audio MP4 + SSE + Lyrics"| TV
+  GUESTS -->|"Pesquisa + Pedidos + Votos 🔥"| RADIUM
+  PI -.->|"Fallback HDMI para /tv"| TV
+```
+
+| Serviço | Hardware | Stack | Papel no ecossistema |
+| :--- | :--- | :--- | :--- |
+| **Radium** | Samsung A53 5G (`:4100`) | Fastify, React 19, `yt-dlp`, `youtubei.js`, LRCLIB | Rádio colaborativa, jukebox de festa e karaoke na TV |
+| **a53-status** | Samsung A53 5G (`:3000`) | Node.js + App Android | Telemetria de CPU/RAM/serviços e alertas do servidor |
+| **a53-drop** | Samsung A53 5G (`:3001`) | Node.js + SSE + App Android | Partilha instantânea de ficheiros e clipboard na LAN |
+| **CasaApp** | Raspberry Pi 4B (`:8080`) | Go + React + SQLite + go2rtc | Painel IoT familiar (EVs, luzes, portões, câmaras) |
+
+---
+
+## Arranque Rápido
+
+### Requisitos
+- **Node.js 22+** (testado em Node 24 e Node 26)
+- **`yt-dlp`** no `PATH` (opcional mas altamente recomendado para áudio direto sem anúncios; instala com `pip install -U yt-dlp`)
+
+### 1. Desenvolvimento local
 ```bash
+git clone https://github.com/GuilhermeAlves-D3V/Radium.git
+cd Radium
 npm install
 npm run dev
 ```
+- **Telemóveis / Comando**: `http://localhost:5173`
+- **Ecrã da TV**: `http://localhost:5173/tv`
 
-URLs principais:
-
-- PWA: `http://localhost:5173`
-- API: `http://localhost:4100`
-- Healthcheck: `http://localhost:4100/health`
-
-## Ligar um stream real
-
-Enquanto nao houver stream ou AzuraCast configurado, a PWA fica em modo demo: mostra a rotacao e a grelha, mas nao toca audio.
-
-Cria `apps/api/.env` a partir de `apps/api/.env.example` e define:
-
+### 2. Produção / Home Server (A53 Termux, Raspberry Pi ou Linux com PM2)
 ```bash
-AZURACAST_NOW_PLAYING_URL=http://localhost/api/nowplaying/radium
-RADIUM_PUBLIC_URL=http://localhost:5173
-```
-
-Depois reinicia:
-
-```bash
-npm run dev
-```
-
-Com `AZURACAST_NOW_PLAYING_URL`, a API da Radium usa o AzuraCast como fonte de verdade para URL do stream, musica atual, proxima musica, progresso da faixa e estado online/offline.
-
-Se quiseres forcar um stream manualmente, tambem podes definir:
-
-```bash
-RADIUM_STREAM_URL=http://localhost/listen/radium/radio.mp3
-```
-
-## Party mode local
-
-Para usar numa festa em casa, corre o AzuraCast e a Radium no teu PC, com `HOST=0.0.0.0` e URLs no IP local do PC. Os convidados entram em `http://IP-DO-PC:5173`.
-
-O painel admin vive em `/admin` e fica protegido por `RADIUM_ADMIN_PIN`. A fila social e guardada em `apps/api/data/party-queue.json`.
-
-Guia completo: `docs/party-mode.md`.
-
-## Build
-
-```bash
+npm install
 npm run build
-npm run start
+RADIUM_PUBLIC_URL=http://192.168.1.95:4100 HOST=0.0.0.0 PORT=4100 pm2 start apps/api/dist/server.js --name radium
+pm2 save
+```
+*(Em produção, a API Fastify serve diretamente os ficheiros estáticos de `apps/web/dist` na mesma porta `4100`.)*
+
+### 3. Docker Compose
+```bash
+RADIUM_PUBLIC_URL=http://192.168.1.95:4100 docker compose up -d --build
 ```
 
-Em producao, a API serve tambem o build da PWA em `apps/web/dist`.
+---
 
-## Deploy na Vercel
+## Variáveis de Ambiente (`apps/api/.env`)
 
-O repo inclui `vercel.json` e endpoints serverless em `api/*`, por isso a PWA consegue usar `/api/bootstrap`, `/api/now-playing`, `/api/schedule` e restantes rotas tambem na Vercel.
+| Variável | Predefinição | Descrição |
+| :--- | :--- | :--- |
+| `PORT` | `4100` | Porta HTTP da API e da PWA |
+| `HOST` | `0.0.0.0` | Interface de escuta |
+| `RADIUM_PUBLIC_URL` | Detetado via IP LAN | URL impresso no QR Code da TV (ex.: `http://192.168.1.95:4100`) |
+| `YTDLP_PATH` | Auto-detetado | Caminho explícito para o binário `yt-dlp` |
+| `LOG_LEVEL` | `info` | Nível de logs do Fastify |
 
-Nota: Vercel serve bem a PWA publica/demo, mas nao substitui o modo festa local. Para convidados na tua casa ouvirem o AzuraCast do teu PC, usa o IP local do PC.
+---
 
-Config recomendada na Vercel:
+## API & Estrutura
 
-- Framework Preset: `Vite`
-- Build Command: `npm run build -w @radium/web`
-- Output Directory: `apps/web/dist`
-- Install Command: `npm install`
+```text
+Radium/
+├── apps/
+│   ├── api/                 # Backend Fastify + TypeScript
+│   │   └── src/
+│   │       ├── server.ts         # Rotas REST, SSE (/api/events) e proxy /api/stream/:videoId
+│   │       ├── jukeboxStore.ts   # Fila colaborativa, votos, fallback playlist e persistência
+│   │       ├── youtube.ts        # Pesquisa YouTube Music, playlists e extração yt-dlp
+│   │       └── lyrics.ts         # Cliente LRCLIB + parser LRC + fallback YouTube Music
+│   └── web/                 # Frontend React 19 + Vite + PWA
+│       └── src/
+│           ├── App.tsx           # Vista mobile (/) e palco TV + Karaoke (/tv)
+│           ├── api.ts            # Cliente HTTP + EventSource SSE com reconexão
+│           └── styles.css        # Tema escuro carvão + laranja Radium (#f27730)
+└── docs/media/              # GIF demo e screenshots usados neste README
+```
 
-Variavel opcional para ligar audio real e metadados:
+### Principais endpoints
+- `GET /health` — estado do servidor, disponibilidade de `yt-dlp` e URL público
+- `GET /api/state` & `GET /api/events` — snapshot inicial e stream SSE em tempo real
+- `GET /api/search?q=...` — pesquisa no YouTube Music
+- `POST /api/queue`, `POST /api/queue/:id/vote`, `POST /api/queue/:id/action`, `DELETE /api/queue` — gestão colaborativa da fila
+- `POST /api/player/control`, `POST /api/player/ended`, `POST /api/tv/heartbeat` — sincronização do player da TV
+- `GET /api/stream/:videoId` — stream de áudio com suporte a `Range`
+- `GET /api/lyrics` — letras sincronizadas LRC ou texto simples
+
+---
+
+## Testes
 
 ```bash
-AZURACAST_NOW_PLAYING_URL=https://teu-azuracast-publico/api/nowplaying/radium
+npm run typecheck
+npm test
+npm run build
 ```
 
-Para um deploy publico real, usa URLs acessiveis pela internet, nao `localhost`.
+---
 
-Mais detalhes: `docs/deploy-vercel.md`.
-
-## Conteudo inicial
-
-Os dados seed vivem em `apps/api/data`:
-
-- `station.json`: identidade e configuracao da Radium.
-- `tracks.json`: faixas placeholder, sem audio incluido.
-- `playlists.json`: rotacoes iniciais.
-- `programs.json`: programas.
-- `schedule.json`: grelha semanal.
-
-## Nota legal
-
-O projeto esta configurado como hobby pessoal. Antes de uma emissao publica com musica comercial, confirma licencas e enquadramento com as entidades relevantes em Portugal. Mantem o stream privado ou usa conteudo autorizado ate isso estar resolvido.
+Feito por [Guilherme Alves](https://github.com/GuilhermeAlves-D3V) para transformar qualquer sala numa pista de música e karaoke.

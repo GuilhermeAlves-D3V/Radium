@@ -1,4 +1,4 @@
-const CACHE_NAME = "radium-shell-v3";
+const CACHE_NAME = "radium-shell-v4";
 const APP_SHELL = ["/", "/manifest.webmanifest", "/assets/radium-studio.png"];
 
 self.addEventListener("install", (event) => {

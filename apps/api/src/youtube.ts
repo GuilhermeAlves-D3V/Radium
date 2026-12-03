@@ -509,3 +509,25 @@ export async function resolveAudioStream(
   streamCache.set(videoId, resolved);
   return resolved;
 }
+
+export async function getYoutubeLyrics(videoId: string): Promise<string[]> {
+  if (!isValidVideoId(videoId)) {
+    return [];
+  }
+
+  try {
+    const yt = await getInnertube();
+    const lyrics = await yt.music.getLyrics(videoId);
+    const text = asText((lyrics as { description?: unknown } | undefined)?.description);
+    if (!text) {
+      return [];
+    }
+
+    return text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}

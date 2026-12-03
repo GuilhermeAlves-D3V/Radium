@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { config } from "./config.js";
 import { jukeboxStore, resolvePublicUrl } from "./jukeboxStore.js";
+import { getTrackLyrics } from "./lyrics.js";
 import {
   invalidateAudioCache,
   isValidVideoId,
@@ -58,6 +59,13 @@ const heartbeatSchema = z.object({
 
 const fallbackPlaylistSchema = z.object({
   url: z.string().trim().min(5).max(500)
+});
+
+const lyricsQuerySchema = z.object({
+  videoId: z.string().regex(/^[a-zA-Z0-9_-]{11}$/),
+  title: z.string().trim().max(180).optional(),
+  artist: z.string().trim().max(140).optional(),
+  duration: z.coerce.number().nonnegative().optional()
 });
 
 const app = Fastify({
@@ -135,6 +143,25 @@ app.get<{
   } catch (error) {
     request.log.error(error, "music search failed");
     return reply.code(502).send({ error: "search_failed" });
+  }
+});
+
+app.get("/api/lyrics", async (request, reply) => {
+  const parsed = lyricsQuerySchema.safeParse(request.query);
+  if (!parsed.success) {
+    return reply.code(400).send({ error: "invalid_lyrics_query" });
+  }
+
+  try {
+    return await getTrackLyrics({
+      videoId: parsed.data.videoId,
+      title: parsed.data.title,
+      artist: parsed.data.artist,
+      durationSeconds: parsed.data.duration
+    });
+  } catch (error) {
+    request.log.warn(error, "lyrics fetch failed");
+    return reply.code(502).send({ error: "lyrics_unavailable" });
   }
 });
 

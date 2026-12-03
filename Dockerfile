@@ -1,5 +1,8 @@
 FROM node:24-alpine
 
+RUN apk add --no-cache python3 py3-pip ffmpeg \
+  && pip3 install --no-cache-dir --break-system-packages yt-dlp
+
 WORKDIR /app
 
 COPY package*.json ./
@@ -18,4 +21,3 @@ ENV PORT=4100
 EXPOSE 4100
 
 CMD ["npm", "run", "start"]
-

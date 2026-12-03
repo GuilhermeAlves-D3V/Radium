@@ -9,6 +9,9 @@ services:
       PORT: "4100"
       HOST: "0.0.0.0"
       LOG_LEVEL: "info"
-      RADIUM_STREAM_URL: "${RADIUM_STREAM_URL:-}"
       RADIUM_PUBLIC_URL: "${RADIUM_PUBLIC_URL:-http://localhost:4100}"
+    volumes:
+      - radium_data:/app/apps/api/data
 
+volumes:
+  radium_data:

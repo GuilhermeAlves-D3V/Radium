@@ -2,7 +2,8 @@ import type {
   EnqueueResult,
   JukeboxCommand,
   JukeboxSnapshot,
-  SearchTrack
+  SearchTrack,
+  TrackLyrics
 } from "./types";
 
 const VOTER_KEY = "radium_voter_id";
@@ -173,6 +174,21 @@ export function clearFallbackPlaylist(): Promise<JukeboxSnapshot> {
   return request<JukeboxSnapshot>("/api/fallback-playlist", {
     method: "DELETE"
   });
+}
+
+export function getLyrics(track: {
+  videoId: string;
+  title: string;
+  artist: string;
+  durationSeconds: number;
+}): Promise<TrackLyrics> {
+  const params = new URLSearchParams({
+    videoId: track.videoId,
+    title: track.title,
+    artist: track.artist,
+    duration: String(Math.round(track.durationSeconds || 0))
+  });
+  return request<TrackLyrics>(`/api/lyrics?${params.toString()}`);
 }
 
 export function connectEvents(

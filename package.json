@@ -1,9 +1,9 @@
 {
   "name": "radium",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Personal online radio ecosystem for Radium.",
+  "description": "Collaborative house party jukebox & karaoke TV powered by YouTube Music, Fastify, and React.",
   "workspaces": [
     "apps/api",
     "apps/web"
@@ -14,6 +14,7 @@
     "dev:web": "npm run dev -w @radium/web",
     "build": "npm run build -w @radium/api && npm run build -w @radium/web",
     "start": "npm run start -w @radium/api",
+    "test": "node --import tsx --test apps/api/src/*.test.ts",
     "typecheck": "npm run typecheck --workspaces --if-present"
   },
   "devDependencies": {

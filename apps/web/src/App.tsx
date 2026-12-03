@@ -5,6 +5,7 @@ import {
   ListMusic,
   ListStart,
   Maximize2,
+  Mic2,
   Minimize2,
   Music2,
   Pause,
@@ -21,7 +22,7 @@ import {
   X
 } from "lucide-react";
 import QRCode from "qrcode";
-import type { CSSProperties } from "react";
+import type { CSSProperties, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearFallbackPlaylist,
@@ -29,6 +30,7 @@ import {
   connectEvents,
   controlPlayer,
   enqueueTrack,
+  getLyrics,
   getState,
   getVoterId,
   notifyTrackEnded,
@@ -38,7 +40,7 @@ import {
   setFallbackPlaylist,
   toggleVote
 } from "./api";
-import type { JukeboxCommand, JukeboxSnapshot, SearchTrack } from "./types";
+import type { JukeboxCommand, JukeboxSnapshot, SearchTrack, TrackLyrics } from "./types";
 
 type AppRoute = "remote" | "tv";
 
@@ -96,6 +98,16 @@ function formatSeconds(totalSeconds: number): string {
   }
 
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function handleCoverError(
+  event: SyntheticEvent<HTMLImageElement>,
+  videoId: string
+) {
+  const fallback = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  if (event.currentTarget.src !== fallback) {
+    event.currentTarget.src = fallback;
+  }
 }
 
 export function App() {
@@ -320,20 +332,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
     }
   }
 
-  async function handlePlayerControl(
-    action: "play" | "pause" | "toggle" | "skip" | "previous" | "seek",
-    value?: number
-  ) {
-    setError(null);
-    try {
-      const next = await controlPlayer(action, value);
-      setSnapshot(next);
-      setLocalProgress(next.playback.progressSeconds);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Falha ao controlar o player.");
-    }
-  }
-
   async function handleVote(id: string) {
     try {
       const next = await toggleVote(id);
@@ -454,6 +452,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                   className="now-cover"
                   src={currentTrack.thumbnailUrl}
                   alt={currentTrack.title}
+                  onError={(e) => handleCoverError(e, currentTrack.videoId)}
                 />
                 <div className="now-meta">
                   <div className="now-chip-row">
@@ -472,39 +471,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                 <div className="progress-times">
                   <span>{formatSeconds(localProgress)}</span>
                   <span>{durationSeconds > 0 ? formatSeconds(durationSeconds) : "--:--"}</span>
-                </div>
-              </div>
-
-              <div className="player-controls-row">
-                <div className="transport-buttons">
-                  <button
-                    type="button"
-                    className="ctrl-btn"
-                    onClick={() => void handlePlayerControl("previous")}
-                    aria-label="Música anterior"
-                  >
-                    <SkipBack size={20} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ctrl-btn ctrl-play"
-                    onClick={() => void handlePlayerControl("toggle")}
-                    aria-label={snapshot?.playback.isPlaying ? "Pausar" : "Tocar"}
-                  >
-                    {snapshot?.playback.isPlaying ? (
-                      <Pause size={22} fill="currentColor" />
-                    ) : (
-                      <Play size={22} fill="currentColor" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="ctrl-btn"
-                    onClick={() => void handlePlayerControl("skip")}
-                    aria-label="Próxima música"
-                  >
-                    <SkipForward size={20} />
-                  </button>
                 </div>
               </div>
             </>
@@ -559,6 +525,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                       src={track.thumbnailUrl}
                       alt=""
                       loading="lazy"
+                      onError={(e) => handleCoverError(e, track.videoId)}
                     />
                     <div className="track-info">
                       <strong>{track.title}</strong>
@@ -620,6 +587,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                       src={item.thumbnailUrl}
                       alt=""
                       loading="lazy"
+                      onError={(e) => handleCoverError(e, item.videoId)}
                     />
                     <div className="track-info">
                       <strong>{item.title}</strong>
@@ -768,11 +736,17 @@ function TvStagePage() {
   const ytPlayerRef = useRef<YtPlayerInstance | null>(null);
   const endedSentForIdRef = useRef<string | null>(null);
   const snapshotRef = useRef<JukeboxSnapshot | null>(null);
+  const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeLyricRef = useRef<HTMLParagraphElement | null>(null);
+  const lastScrolledIndexRef = useRef<number>(-1);
 
   const [snapshot, setSnapshot] = useState<JukeboxSnapshot | null>(null);
   const [started, setStarted] = useState(false);
   const [useYoutubeFallback, setUseYoutubeFallback] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [karaokeMode, setKaraokeMode] = useState(false);
+  const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -859,11 +833,57 @@ function TvStagePage() {
 
   useEffect(() => {
     endedSentForIdRef.current = null;
+    lastScrolledIndexRef.current = -1;
     setUseYoutubeFallback(false);
     setStatusNotice(null);
     setProgress(0);
     setDuration(currentTrack?.durationSeconds ?? 0);
   }, [currentTrack?.id]);
+
+  // Preload lyrics whenever the current track changes so Karaoke mode toggles instantaneously.
+  useEffect(() => {
+    if (!currentTrack) {
+      setLyrics(null);
+      setLyricsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLyricsLoading(true);
+    setLyrics(null);
+
+    void getLyrics({
+      videoId: currentTrack.videoId,
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      durationSeconds: currentTrack.durationSeconds
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setLyrics(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLyrics({
+            videoId: currentTrack.videoId,
+            synced: false,
+            lines: [],
+            plainLines: [],
+            source: "none"
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLyricsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrack?.id, currentTrack?.videoId]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -949,7 +969,7 @@ function TvStagePage() {
               if (dur > 0) {
                 setDuration(dur);
               }
-            }, 500);
+            }, 250);
           },
           onStateChange: (event) => {
             if (cancelled) {
@@ -1030,6 +1050,60 @@ function TvStagePage() {
     return () => window.clearInterval(id);
   }, [started, progress, duration, useYoutubeFallback]);
 
+  const effectiveDuration = duration || currentTrack?.durationSeconds || 0;
+  const progressPct =
+    effectiveDuration > 0
+      ? Math.min(100, Math.max(0, (progress / effectiveDuration) * 100))
+      : 0;
+
+  const activeLyricIndex = useMemo(() => {
+    if (!lyrics?.synced || lyrics.lines.length === 0) {
+      return -1;
+    }
+
+    let found = -1;
+    for (let i = 0; i < lyrics.lines.length; i += 1) {
+      if (lyrics.lines[i]!.timeSeconds <= progress + 0.35) {
+        found = i;
+      } else {
+        break;
+      }
+    }
+    return found;
+  }, [lyrics, progress]);
+
+  // Smoothly keep the active synced lyric centered in Karaoke mode.
+  useEffect(() => {
+    if (!karaokeMode || !lyrics?.synced || activeLyricIndex < 0) {
+      return;
+    }
+    if (lastScrolledIndexRef.current === activeLyricIndex) {
+      return;
+    }
+    lastScrolledIndexRef.current = activeLyricIndex;
+    activeLyricRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "center"
+    });
+  }, [karaokeMode, lyrics?.synced, activeLyricIndex]);
+
+  // Proportional auto-scroll for unsynced plain lyrics.
+  useEffect(() => {
+    if (!karaokeMode || !lyrics || lyrics.synced || lyrics.plainLines.length === 0) {
+      return;
+    }
+    const container = lyricsScrollRef.current;
+    if (!container || effectiveDuration <= 0) {
+      return;
+    }
+
+    const scrollable = container.scrollHeight - container.clientHeight;
+    if (scrollable > 0) {
+      const ratio = Math.min(1, Math.max(0, progress / effectiveDuration));
+      container.scrollTop = scrollable * ratio;
+    }
+  }, [karaokeMode, lyrics, progress, effectiveDuration]);
+
   async function startPartyTv() {
     setStarted(true);
     try {
@@ -1060,12 +1134,6 @@ function TvStagePage() {
       // Ignore fullscreen denial on TV browsers.
     }
   }
-
-  const effectiveDuration = duration || currentTrack?.durationSeconds || 0;
-  const progressPct =
-    effectiveDuration > 0
-      ? Math.min(100, Math.max(0, (progress / effectiveDuration) * 100))
-      : 0;
 
   return (
     <div className="tv-stage">
@@ -1133,37 +1201,106 @@ function TvStagePage() {
             </span>
           </header>
 
-          <div className="tv-hero-center">
+          <div className={`tv-hero-center ${karaokeMode && currentTrack ? "is-karaoke" : ""}`}>
             {currentTrack ? (
-              <>
-                <div className="tv-artwork-wrap">
+              karaokeMode ? (
+                <div className="tv-karaoke-view">
                   {useYoutubeFallback ? (
-                    <div ref={ytContainerRef} className="tv-yt-fallback" />
-                  ) : (
+                    <div ref={ytContainerRef} className="tv-yt-hidden" />
+                  ) : null}
+
+                  <div className="tv-karaoke-head">
                     <img
-                      className="tv-artwork"
+                      className="tv-karaoke-thumb"
                       src={currentTrack.thumbnailUrl}
                       alt={currentTrack.title}
+                      onError={(e) => handleCoverError(e, currentTrack.videoId)}
                     />
-                  )}
-                </div>
-
-                <div className="tv-track-details">
-                  <h2>{currentTrack.title}</h2>
-                  <p className="tv-artist">{currentTrack.artist}</p>
-                  {statusNotice ? <p className="tv-notice">{statusNotice}</p> : null}
-                </div>
-
-                <div className="tv-progress-block">
-                  <div className="tv-progress-bar">
-                    <div className="tv-progress-fill" style={{ width: `${progressPct}%` }} />
+                    <div className="tv-karaoke-meta">
+                      <h2>{currentTrack.title}</h2>
+                      <p>{currentTrack.artist}</p>
+                    </div>
+                    <span className="tv-karaoke-badge">
+                      {lyrics?.synced ? "KARAOKE SYNC" : "MODO LETRA"}
+                    </span>
                   </div>
-                  <div className="tv-time-labels">
-                    <span>{formatSeconds(progress)}</span>
-                    <span>{effectiveDuration > 0 ? formatSeconds(effectiveDuration) : "--:--"}</span>
+
+                  <div ref={lyricsScrollRef} className="tv-lyrics-scroll">
+                    {lyricsLoading ? (
+                      <p className="tv-lyrics-status">A procurar letra...</p>
+                    ) : lyrics?.synced && lyrics.lines.length > 0 ? (
+                      <div className="tv-lyrics-lines">
+                        {lyrics.lines.map((line, idx) => {
+                          const isActive = idx === activeLyricIndex;
+                          const isPast = activeLyricIndex >= 0 && idx < activeLyricIndex;
+                          return (
+                            <p
+                              key={`${line.timeSeconds}-${idx}`}
+                              ref={isActive ? activeLyricRef : undefined}
+                              className={`tv-lyric-line ${isActive ? "is-active" : ""} ${isPast ? "is-past" : ""}`}
+                            >
+                              {line.text}
+                            </p>
+                          );
+                        })}
+                      </div>
+                    ) : lyrics && lyrics.plainLines.length > 0 ? (
+                      <div className="tv-lyrics-lines">
+                        {lyrics.plainLines.map((line, idx) => (
+                          <p key={idx} className="tv-lyric-line is-plain">
+                            {line}
+                          </p>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="tv-lyrics-status">
+                        Letra não encontrada para esta faixa.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="tv-progress-block is-karaoke">
+                    <div className="tv-progress-bar">
+                      <div className="tv-progress-fill" style={{ width: `${progressPct}%` }} />
+                    </div>
+                    <div className="tv-time-labels">
+                      <span>{formatSeconds(progress)}</span>
+                      <span>{effectiveDuration > 0 ? formatSeconds(effectiveDuration) : "--:--"}</span>
+                    </div>
                   </div>
                 </div>
-              </>
+              ) : (
+                <>
+                  <div className="tv-artwork-wrap">
+                    {useYoutubeFallback ? (
+                      <div ref={ytContainerRef} className="tv-yt-fallback" />
+                    ) : (
+                      <img
+                        className="tv-artwork"
+                        src={currentTrack.thumbnailUrl}
+                        alt={currentTrack.title}
+                        onError={(e) => handleCoverError(e, currentTrack.videoId)}
+                      />
+                    )}
+                  </div>
+
+                  <div className="tv-track-details">
+                    <h2>{currentTrack.title}</h2>
+                    <p className="tv-artist">{currentTrack.artist}</p>
+                    {statusNotice ? <p className="tv-notice">{statusNotice}</p> : null}
+                  </div>
+
+                  <div className="tv-progress-block">
+                    <div className="tv-progress-bar">
+                      <div className="tv-progress-fill" style={{ width: `${progressPct}%` }} />
+                    </div>
+                    <div className="tv-time-labels">
+                      <span>{formatSeconds(progress)}</span>
+                      <span>{effectiveDuration > 0 ? formatSeconds(effectiveDuration) : "--:--"}</span>
+                    </div>
+                  </div>
+                </>
+              )
             ) : (
               <div className="tv-waiting">
                 <Music2 size={56} />
@@ -1174,7 +1311,19 @@ function TvStagePage() {
           </div>
 
           <footer className="tv-controls-bar">
-            <div className="tv-controls-spacer" aria-hidden="true" />
+            <div className="tv-controls-left">
+              <button
+                type="button"
+                className={`tv-mode-btn ${karaokeMode ? "is-active" : ""}`}
+                onClick={() => setKaraokeMode((prev) => !prev)}
+                disabled={!currentTrack}
+                aria-pressed={karaokeMode}
+              >
+                <Mic2 size={17} />
+                <span>Letra</span>
+              </button>
+            </div>
+
             <div className="tv-transport">
               <button
                 type="button"
@@ -1239,7 +1388,12 @@ function TvStagePage() {
                 {snapshot.queue.slice(0, 4).map((item, idx) => (
                   <div className="tv-queue-row" key={item.id}>
                     <span className="tv-q-num">{idx + 1}</span>
-                    <img className="tv-q-thumb" src={item.thumbnailUrl} alt="" />
+                    <img
+                      className="tv-q-thumb"
+                      src={item.thumbnailUrl}
+                      alt=""
+                      onError={(e) => handleCoverError(e, item.videoId)}
+                    />
                     <div className="tv-q-info">
                       <strong>{item.title}</strong>
                       <span>{item.artist}</span>

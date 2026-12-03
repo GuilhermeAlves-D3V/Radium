@@ -58,3 +58,16 @@ export type EnqueueResult = {
   track: QueueTrack;
   snapshot: JukeboxSnapshot;
 };
+
+export type LyricLine = {
+  timeSeconds: number;
+  text: string;
+};
+
+export type TrackLyrics = {
+  videoId: string;
+  synced: boolean;
+  lines: LyricLine[];
+  plainLines: string[];
+  source: "lrclib" | "youtube" | "none";
+};
