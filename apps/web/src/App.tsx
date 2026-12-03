@@ -18,10 +18,10 @@ import {
   SkipForward,
   Trash2,
   Tv,
-  Volume2,
   X
 } from "lucide-react";
 import QRCode from "qrcode";
+import type { CSSProperties } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearFallbackPlaylist,
@@ -29,7 +29,6 @@ import {
   connectEvents,
   controlPlayer,
   enqueueTrack,
-  getGuestName,
   getState,
   getVoterId,
   notifyTrackEnded,
@@ -37,10 +36,9 @@ import {
   searchTracks,
   sendTvHeartbeat,
   setFallbackPlaylist,
-  setGuestName,
   toggleVote
 } from "./api";
-import type { JukeboxCommand, JukeboxSnapshot, QueueTrack, SearchTrack } from "./types";
+import type { JukeboxCommand, JukeboxSnapshot, SearchTrack } from "./types";
 
 type AppRoute = "remote" | "tv";
 
@@ -100,16 +98,6 @@ function formatSeconds(totalSeconds: number): string {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
-function sourceBadgeLabel(track: QueueTrack): string {
-  if (track.source === "autoplay") {
-    return "Autoplay";
-  }
-  if (track.source === "fallback") {
-    return track.addedBy || "Playlist";
-  }
-  return `Pedido por ${track.addedBy || "Convidado"}`;
-}
-
 export function App() {
   const [route, setRoute] = useState<AppRoute>(() => getRouteFromLocation());
 
@@ -132,50 +120,50 @@ export function App() {
   }
 
   if (route === "tv") {
-    return <TvStagePage onNavigateRemote={() => navigate("remote")} />;
+    return <TvStagePage />;
   }
 
   return <PartyRemotePage onNavigateTv={() => navigate("tv")} />;
 }
 
-function QrCodeBox({ url, size = 220 }: { url: string; size?: number }) {
-  const [svgMarkup, setSvgMarkup] = useState<string>("");
+function QrCodeBox({ url, size }: { url: string; size?: number }) {
+  const [dataUrl, setDataUrl] = useState<string>("");
 
   useEffect(() => {
     let active = true;
-    QRCode.toString(url, {
-      type: "svg",
+    QRCode.toDataURL(url, {
+      width: 512,
       margin: 1,
-      width: size,
+      errorCorrectionLevel: "M",
       color: {
         dark: "#11100f",
         light: "#ffffff"
       }
     })
-      .then((svg) => {
+      .then((generated) => {
         if (active) {
-          setSvgMarkup(svg);
+          setDataUrl(generated);
         }
       })
       .catch(() => {
         if (active) {
-          setSvgMarkup("");
+          setDataUrl("");
         }
       });
 
     return () => {
       active = false;
     };
-  }, [url, size]);
+  }, [url]);
+
+  const frameStyle = size
+    ? ({ "--qr-size": `${size}px` } as CSSProperties)
+    : undefined;
 
   return (
-    <div className="qr-frame" style={{ width: size, height: size }}>
-      {svgMarkup ? (
-        <div
-          className="qr-svg"
-          dangerouslySetInnerHTML={{ __html: svgMarkup }}
-          aria-label={`QR code para ${url}`}
-        />
+    <div className="qr-frame" style={frameStyle}>
+      {dataUrl ? (
+        <img className="qr-img" src={dataUrl} alt={`QR code para ${url}`} />
       ) : (
         <span className="qr-fallback">{url}</span>
       )}
@@ -187,13 +175,11 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
   const voterId = useMemo(() => getVoterId(), []);
   const [snapshot, setSnapshot] = useState<JukeboxSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
-  const [guestName, setGuestNameState] = useState(() => getGuestName());
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<SearchTrack[]>([]);
   const [addedFeedback, setAddedFeedback] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
   const [localProgress, setLocalProgress] = useState(0);
   const [qrOpen, setQrOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -225,7 +211,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
     const disconnect = connectEvents((next) => {
       setSnapshot(next);
       setLocalProgress(next.playback.progressSeconds);
-      setVolumeDraft(null);
       setError(null);
     });
 
@@ -306,13 +291,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
     snapshot?.playback.durationSeconds || currentTrack?.durationSeconds || 0;
   const progressRatio =
     durationSeconds > 0 ? Math.min(100, Math.max(0, (localProgress / durationSeconds) * 100)) : 0;
-  const displayVolume = volumeDraft ?? snapshot?.playback.volume ?? 0.85;
   const publicUrl = snapshot?.publicUrl || window.location.origin;
-
-  function updateGuestName(value: string) {
-    setGuestNameState(value);
-    setGuestName(value);
-  }
 
   async function handleAddTrack(track: SearchTrack, playNext = false) {
     setBusyAction(track.videoId);
@@ -321,7 +300,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
     try {
       const result = await enqueueTrack({
         track,
-        addedBy: guestName,
         playNext
       });
       setSnapshot(result.snapshot);
@@ -343,7 +321,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
   }
 
   async function handlePlayerControl(
-    action: "play" | "pause" | "toggle" | "skip" | "previous" | "volume" | "seek",
+    action: "play" | "pause" | "toggle" | "skip" | "previous" | "seek",
     value?: number
   ) {
     setError(null);
@@ -484,7 +462,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                   </div>
                   <h2>{currentTrack.title}</h2>
                   <p className="now-artist">{currentTrack.artist}</p>
-                  <p className="now-requester">{sourceBadgeLabel(currentTrack)}</p>
                 </div>
               </div>
 
@@ -529,37 +506,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                     <SkipForward size={20} />
                   </button>
                 </div>
-
-                <label className="volume-slider-wrap">
-                  <Volume2 size={17} />
-                  <input
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.02"
-                    value={displayVolume}
-                    onChange={(event) => {
-                      const val = Number(event.target.value);
-                      setVolumeDraft(val);
-                    }}
-                    onMouseUp={() => {
-                      if (volumeDraft !== null) {
-                        void handlePlayerControl("volume", volumeDraft);
-                      }
-                    }}
-                    onTouchEnd={() => {
-                      if (volumeDraft !== null) {
-                        void handlePlayerControl("volume", volumeDraft);
-                      }
-                    }}
-                    onKeyUp={() => {
-                      if (volumeDraft !== null) {
-                        void handlePlayerControl("volume", volumeDraft);
-                      }
-                    }}
-                    aria-label="Volume da TV"
-                  />
-                </label>
               </div>
             </>
           ) : (
@@ -598,17 +544,6 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
               </button>
             ) : null}
           </div>
-
-          <label className="guest-name-bar">
-            <span>O teu nome:</span>
-            <input
-              type="text"
-              value={guestName}
-              onChange={(event) => updateGuestName(event.target.value)}
-              placeholder="Convidado (opcional)"
-              maxLength={40}
-            />
-          </label>
 
           {searching ? <p className="search-status">A procurar no YouTube Music...</p> : null}
 
@@ -688,9 +623,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
                     />
                     <div className="track-info">
                       <strong>{item.title}</strong>
-                      <span>
-                        {item.artist} • {item.addedBy}
-                      </span>
+                      <span>{item.artist}</span>
                     </div>
                     <div className="queue-item-actions">
                       <button
@@ -750,8 +683,8 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
               </button>
             </div>
             <div className="modal-qr-body">
-              <QrCodeBox url={publicUrl} size={230} />
-              <p>Aponta a câmara do telemóvel (no mesmo Wi-Fi) para pedir músicas:</p>
+              <QrCodeBox url={publicUrl} size={220} />
+              <p>Lê para pedir música no mesmo Wi-Fi:</p>
               <code className="url-code">{publicUrl}</code>
             </div>
           </div>
@@ -829,7 +762,7 @@ function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
   );
 }
 
-function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
+function TvStagePage() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YtPlayerInstance | null>(null);
@@ -863,14 +796,6 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
   const handleCommand = useCallback((command: JukeboxCommand) => {
     const audio = audioRef.current;
     const ytPlayer = ytPlayerRef.current;
-
-    if (command.type === "volume" && typeof command.value === "number") {
-      if (audio) {
-        audio.volume = command.value;
-      }
-      ytPlayer?.setVolume(Math.round(command.value * 100));
-      return;
-    }
 
     if (command.type === "seek" && typeof command.value === "number") {
       if (audio && !useYoutubeFallback) {
@@ -932,7 +857,6 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
-  // Reset fallback mode whenever track changes.
   useEffect(() => {
     endedSentForIdRef.current = null;
     setUseYoutubeFallback(false);
@@ -941,7 +865,6 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
     setDuration(currentTrack?.durationSeconds ?? 0);
   }, [currentTrack?.id]);
 
-  // Primary HTML5 <audio> playback synchronization.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !started || !currentTrack || useYoutubeFallback) {
@@ -954,7 +877,7 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
       audio.load();
     }
 
-    audio.volume = snapshot?.playback.volume ?? 0.85;
+    audio.volume = 1;
 
     if (snapshot?.playback.isPlaying) {
       void audio.play().catch(() => undefined);
@@ -966,11 +889,9 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
     currentTrack?.id,
     currentTrack?.videoId,
     snapshot?.playback.isPlaying,
-    snapshot?.playback.volume,
     useYoutubeFallback
   ]);
 
-  // Fallback YouTube IFrame Player if direct audio stream fails for a track.
   useEffect(() => {
     if (!started || !currentTrack || !useYoutubeFallback || !ytContainerRef.current) {
       return;
@@ -1012,8 +933,7 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
             if (cancelled) {
               return;
             }
-            const vol = Math.round((snapshotRef.current?.playback.volume ?? 0.85) * 100);
-            event.target.setVolume(vol);
+            event.target.setVolume(100);
             if (snapshotRef.current?.playback.isPlaying) {
               event.target.playVideo();
             } else {
@@ -1079,7 +999,6 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
     };
   }, [started, currentTrack?.id, currentTrack?.videoId, useYoutubeFallback, triggerTrackEnded]);
 
-  // Heartbeat to server every 2s while TV stage is open.
   useEffect(() => {
     if (!started) {
       return;
@@ -1125,7 +1044,7 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
     const audio = audioRef.current;
     if (audio && currentTrack) {
       audio.src = `${window.location.origin}/api/stream/${currentTrack.videoId}`;
-      audio.volume = snapshot?.playback.volume ?? 0.85;
+      audio.volume = 1;
       void audio.play().catch(() => undefined);
     }
   }
@@ -1209,14 +1128,9 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
               <span>RADIUM</span>
             </div>
 
-            <div className="tv-status-group">
-              <span className={`tv-state-pill ${snapshot?.playback.isPlaying ? "is-playing" : ""}`}>
-                {snapshot?.playback.isPlaying ? "A TOCAR" : currentTrack ? "EM PAUSA" : "À ESPERA"}
-              </span>
-              <button type="button" className="tv-ghost-btn" onClick={onNavigateRemote}>
-                Modo Comando
-              </button>
-            </div>
+            <span className={`tv-state-pill ${snapshot?.playback.isPlaying ? "is-playing" : ""}`}>
+              {snapshot?.playback.isPlaying ? "A TOCAR" : currentTrack ? "EM PAUSA" : "À ESPERA"}
+            </span>
           </header>
 
           <div className="tv-hero-center">
@@ -1235,7 +1149,6 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
                 </div>
 
                 <div className="tv-track-details">
-                  <p className="tv-requester-chip">{sourceBadgeLabel(currentTrack)}</p>
                   <h2>{currentTrack.title}</h2>
                   <p className="tv-artist">{currentTrack.artist}</p>
                   {statusNotice ? <p className="tv-notice">{statusNotice}</p> : null}
@@ -1261,6 +1174,7 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
           </div>
 
           <footer className="tv-controls-bar">
+            <div className="tv-controls-spacer" aria-hidden="true" />
             <div className="tv-transport">
               <button
                 type="button"
@@ -1292,22 +1206,7 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
               </button>
             </div>
 
-            <div className="tv-right-controls">
-              <label className="tv-volume">
-                <Volume2 size={18} />
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.02"
-                  value={snapshot?.playback.volume ?? 0.85}
-                  onChange={(event) => {
-                    void controlPlayer("volume", Number(event.target.value));
-                  }}
-                  aria-label="Volume"
-                />
-              </label>
-
+            <div className="tv-controls-right">
               <button
                 type="button"
                 className="tv-ctrl-btn"
@@ -1322,10 +1221,9 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
 
         <aside className="tv-side-pane">
           <div className="tv-qr-card">
-            <QrCodeBox url={publicUrl} size={204} />
+            <QrCodeBox url={publicUrl} />
             <div className="tv-qr-copy">
-              <strong>Lê o QR para pedir músicas</strong>
-              <span>Liga-te ao Wi-Fi da casa e adiciona faixas à fila</span>
+              <strong>Lê para pedir música</strong>
               <code>{publicUrl}</code>
             </div>
           </div>
@@ -1338,15 +1236,13 @@ function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
 
             {snapshot && snapshot.queue.length > 0 ? (
               <div className="tv-queue-list">
-                {snapshot.queue.slice(0, 5).map((item, idx) => (
+                {snapshot.queue.slice(0, 4).map((item, idx) => (
                   <div className="tv-queue-row" key={item.id}>
                     <span className="tv-q-num">{idx + 1}</span>
                     <img className="tv-q-thumb" src={item.thumbnailUrl} alt="" />
                     <div className="tv-q-info">
                       <strong>{item.title}</strong>
-                      <span>
-                        {item.artist} • {item.addedBy}
-                      </span>
+                      <span>{item.artist}</span>
                     </div>
                     {item.votes.length > 0 ? (
                       <span className="tv-q-votes">
