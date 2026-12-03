@@ -1,0 +1,123 @@
+.ga-intro-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: #09090b;
+  cursor: pointer;
+  opacity: 1;
+  transition:
+    opacity 380ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    transform 380ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.ga-intro-overlay.is-exiting {
+  opacity: 0;
+  transform: scale(1.03);
+  pointer-events: none;
+}
+
+.ga-intro-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+
+.ga-intro-svg {
+  width: 112px;
+  height: 112px;
+  animation: ga-intro-pop 750ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ga-intro-ring,
+.ga-intro-g,
+.ga-intro-a,
+.ga-intro-a-bar {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+}
+
+.ga-intro-ring {
+  stroke: #3781fc;
+  animation: ga-draw 560ms cubic-bezier(0.22, 1, 0.36, 1) 40ms forwards;
+}
+
+.ga-intro-g {
+  stroke: #ffffff;
+  animation: ga-draw 520ms cubic-bezier(0.22, 1, 0.36, 1) 240ms forwards;
+}
+
+.ga-intro-a {
+  stroke: #ffffff;
+  animation: ga-draw 480ms cubic-bezier(0.22, 1, 0.36, 1) 340ms forwards;
+}
+
+.ga-intro-a-bar {
+  stroke: #ffffff;
+  animation: ga-draw 260ms cubic-bezier(0.22, 1, 0.36, 1) 520ms forwards;
+}
+
+.ga-intro-caption {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.74rem;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: #a1a1aa;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  opacity: 0;
+  transform: translateY(6px);
+  animation: ga-caption-in 360ms cubic-bezier(0.2, 0.8, 0.2, 1) 580ms forwards;
+}
+
+.ga-intro-accent {
+  color: #3781fc;
+  font-weight: 600;
+}
+
+@keyframes ga-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes ga-intro-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes ga-caption-in {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ga-intro-svg {
+    animation: none;
+  }
+
+  .ga-intro-ring,
+  .ga-intro-g,
+  .ga-intro-a,
+  .ga-intro-a-bar {
+    stroke-dashoffset: 0;
+    animation: none;
+  }
+
+  .ga-intro-caption {
+    opacity: 1;
+    transform: none;
+    animation: none;
+  }
+}

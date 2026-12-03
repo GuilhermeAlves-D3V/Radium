@@ -24,6 +24,7 @@ import {
 import QRCode from "qrcode";
 import type { CSSProperties, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GAIntroSplash } from "./components/GAIntroSplash";
 import {
   clearFallbackPlaylist,
   clearQueue,
@@ -131,11 +132,16 @@ export function App() {
     setRoute(next);
   }
 
-  if (route === "tv") {
-    return <TvStagePage />;
-  }
-
-  return <PartyRemotePage onNavigateTv={() => navigate("tv")} />;
+  return (
+    <>
+      <GAIntroSplash brandLabel="MYHOME" appName="RADIUM" />
+      {route === "tv" ? (
+        <TvStagePage />
+      ) : (
+        <PartyRemotePage onNavigateTv={() => navigate("tv")} />
+      )}
+    </>
+  );
 }
 
 function QrCodeBox({ url, size }: { url: string; size?: number }) {
