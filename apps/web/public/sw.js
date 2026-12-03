@@ -1,4 +1,4 @@
-const CACHE_NAME = "radium-shell-v1";
+const CACHE_NAME = "radium-shell-v2";
 const APP_SHELL = ["/", "/manifest.webmanifest", "/assets/radium-studio.png"];
 
 self.addEventListener("install", (event) => {
@@ -26,21 +26,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (event.request.mode === "navigate") {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put("/", clone));
-          return response;
-        })
-        .catch(() => caches.match("/"))
-    );
+  if (event.request.method !== "GET") {
     return;
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => cached ?? fetch(event.request))
+    fetch(event.request)
+      .then((response) => {
+        if (response.ok) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return response;
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached ?? caches.match("/")))
   );
 });
-

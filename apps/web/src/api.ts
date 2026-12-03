@@ -1,133 +1,248 @@
-import type { BootstrapPayload, NowPlaying, PartyPayload, PartyRequest } from "./types";
+import type {
+  EnqueueResult,
+  JukeboxCommand,
+  JukeboxSnapshot,
+  SearchTrack
+} from "./types";
 
-const apiBase = (import.meta.env.VITE_API_URL ?? "").replace(/\/$/, "");
+const VOTER_KEY = "radium_voter_id";
+const NAME_KEY = "radium_guest_name";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${apiBase}${path}`, {
+  const headers: Record<string, string> = {};
+  if (init?.body) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(path, {
+    ...init,
     headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {})
-    },
-    ...init
+      ...headers,
+      ...(init?.headers as Record<string, string> | undefined)
+    }
   });
 
   if (!response.ok) {
-    let message = `Request failed: ${response.status} ${response.statusText}`;
-
+    let message = `Erro ${response.status}`;
     try {
-      const payload = (await response.json()) as { error?: string; message?: string };
-      message = payload.message || payload.error || message;
+      const payload = (await response.json()) as { error?: string };
+      if (payload.error) {
+        message = payload.error;
+      }
     } catch {
-      // Keep the status-based message when the response is not JSON.
+      // Ignore invalid error JSON.
     }
-
     throw new Error(message);
   }
 
-  return response.json() as Promise<T>;
+  return (await response.json()) as T;
 }
 
-export function getBootstrap(): Promise<BootstrapPayload> {
-  return request<BootstrapPayload>("/api/bootstrap");
+function createLocalId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function getNowPlaying(): Promise<NowPlaying> {
-  return request<NowPlaying>("/api/now-playing");
+export function getVoterId(): string {
+  try {
+    const existing = window.localStorage.getItem(VOTER_KEY);
+    if (existing) {
+      return existing;
+    }
+    const created = createLocalId();
+    window.localStorage.setItem(VOTER_KEY, created);
+    return created;
+  } catch {
+    return createLocalId();
+  }
 }
 
-export function getParty(): Promise<PartyPayload> {
-  return request<PartyPayload>("/api/party");
+export function getGuestName(): string {
+  try {
+    return window.localStorage.getItem(NAME_KEY) ?? "";
+  } catch {
+    return "";
+  }
 }
 
-export function addSuggestion(input: {
-  title: string;
-  artist?: string;
-  requestedBy?: string;
-  note?: string;
-}): Promise<PartyRequest> {
-  return request<PartyRequest>("/api/suggestions", {
+export function setGuestName(name: string): void {
+  try {
+    const clean = name.trim().slice(0, 60);
+    if (clean) {
+      window.localStorage.setItem(NAME_KEY, clean);
+    } else {
+      window.localStorage.removeItem(NAME_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+export function getState(): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/state");
+}
+
+export function searchTracks(query: string): Promise<{ tracks: SearchTrack[] }> {
+  return request<{ tracks: SearchTrack[] }>(
+    `/api/search?q=${encodeURIComponent(query.trim())}`
+  );
+}
+
+export function enqueueTrack(input: {
+  track: SearchTrack;
+  addedBy?: string;
+  playNext?: boolean;
+}): Promise<EnqueueResult> {
+  return request<EnqueueResult>("/api/queue", {
+    method: "POST",
+    body: JSON.stringify({
+      videoId: input.track.videoId,
+      title: input.track.title,
+      artist: input.track.artist,
+      thumbnailUrl: input.track.thumbnailUrl,
+      durationSeconds: input.track.durationSeconds,
+      addedBy: input.addedBy?.trim() || "Convidado",
+      voterId: getVoterId(),
+      playNext: Boolean(input.playNext)
+    })
+  });
+}
+
+export function toggleVote(id: string): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>(`/api/queue/${id}/vote`, {
+    method: "POST",
+    body: JSON.stringify({ voterId: getVoterId() })
+  });
+}
+
+export function queueAction(
+  id: string,
+  action: "top" | "up" | "down" | "remove"
+): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>(`/api/queue/${id}/action`, {
+    method: "POST",
+    body: JSON.stringify({ action })
+  });
+}
+
+export function clearQueue(): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/queue", {
+    method: "DELETE"
+  });
+}
+
+export function controlPlayer(
+  action: "play" | "pause" | "toggle" | "skip" | "previous" | "volume" | "seek",
+  value?: number
+): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/player/control", {
+    method: "POST",
+    body: JSON.stringify(value === undefined ? { action } : { action, value })
+  });
+}
+
+export function notifyTrackEnded(trackId: string): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/player/ended", {
+    method: "POST",
+    body: JSON.stringify({ trackId })
+  });
+}
+
+export function sendTvHeartbeat(input: {
+  trackId?: string;
+  isPlaying: boolean;
+  progressSeconds: number;
+  durationSeconds: number;
+}): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/tv/heartbeat", {
     method: "POST",
     body: JSON.stringify(input)
   });
 }
 
-export function verifyAdminPin(pin: string): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/admin/session", {
-    headers: {
-      "X-Radium-Admin": pin
+export function setFallbackPlaylist(url: string): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/fallback-playlist", {
+    method: "POST",
+    body: JSON.stringify({ url })
+  });
+}
+
+export function clearFallbackPlaylist(): Promise<JukeboxSnapshot> {
+  return request<JukeboxSnapshot>("/api/fallback-playlist", {
+    method: "DELETE"
+  });
+}
+
+export function connectEvents(
+  onState: (snapshot: JukeboxSnapshot) => void,
+  onCommand?: (command: JukeboxCommand) => void
+): () => void {
+  let closed = false;
+  let source: EventSource | null = null;
+  let fallbackTimer: number | null = null;
+
+  const startFallbackPoll = () => {
+    if (fallbackTimer !== null) {
+      return;
     }
-  });
-}
+    fallbackTimer = window.setInterval(() => {
+      void getState()
+        .then((snapshot) => {
+          if (!closed) {
+            onState(snapshot);
+          }
+        })
+        .catch(() => undefined);
+    }, 6000);
+  };
 
-export function approveSuggestion(id: string, pin: string): Promise<PartyRequest> {
-  return request<PartyRequest>(`/api/admin/suggestions/${id}/approve`, {
-    method: "POST",
-    headers: {
-      "X-Radium-Admin": pin
-    },
-    body: "{}"
-  });
-}
+  const stopFallbackPoll = () => {
+    if (fallbackTimer !== null) {
+      window.clearInterval(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
 
-export function updateQueueItem(
-  id: string,
-  action: "up" | "down" | "top" | "skip" | "played" | "reject",
-  pin: string
-): Promise<PartyRequest> {
-  return request<PartyRequest>(`/api/admin/queue/${id}`, {
-    method: "POST",
-    headers: {
-      "X-Radium-Admin": pin
-    },
-    body: JSON.stringify({ action })
-  });
-}
+  const open = () => {
+    if (closed) {
+      return;
+    }
+    source = new EventSource("/api/events");
 
-export function skipLiveTrack(pin: string): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/admin/skip", {
-    method: "POST",
-    headers: {
-      "X-Radium-Admin": pin
-    },
-    body: "{}"
-  });
-}
+    source.addEventListener("state", (event) => {
+      stopFallbackPoll();
+      try {
+        const parsed = JSON.parse((event as MessageEvent).data) as JukeboxSnapshot;
+        onState(parsed);
+      } catch {
+        // Ignore malformed SSE frame.
+      }
+    });
 
-export function clearParty(pin: string): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/admin/clear-party", {
-    method: "POST",
-    headers: {
-      "X-Radium-Admin": pin
-    },
-    body: "{}"
-  });
-}
+    source.addEventListener("command", (event) => {
+      if (!onCommand) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse((event as MessageEvent).data) as JukeboxCommand;
+        onCommand(parsed);
+      } catch {
+        // Ignore malformed SSE frame.
+      }
+    });
 
-export function sendListenerEvent(
-  type: "play" | "pause" | "heartbeat" | "install" | "error",
-  payload?: Record<string, unknown>
-): Promise<{ id: string; savedAt: string }> {
-  return request("/api/listener-events", {
-    method: "POST",
-    keepalive: true,
-    body: JSON.stringify({
-      type,
-      at: new Date().toISOString(),
-      sessionId: getSessionId(),
-      payload
-    })
-  });
-}
+    source.onerror = () => {
+      startFallbackPoll();
+    };
+  };
 
-function getSessionId(): string {
-  const key = "radium_session_id";
-  const existing = window.localStorage.getItem(key);
+  open();
 
-  if (existing) {
-    return existing;
-  }
-
-  const sessionId = crypto.randomUUID();
-  window.localStorage.setItem(key, sessionId);
-  return sessionId;
+  return () => {
+    closed = true;
+    stopFallbackPoll();
+    source?.close();
+  };
 }

@@ -1,128 +1,60 @@
-export type Station = {
-  id: string;
-  name: string;
-  tagline: string;
-  description: string;
-  owner: string;
-  timezone: string;
-  locale: string;
-  status: string;
-  streamUrl: string;
-  fallbackStreamUrl: string;
-  publicUrl: string;
-  studioEmail: string;
-  brand: {
-    primary: string;
-    accent: string;
-    ink: string;
-    surface: string;
-  };
-  legalMode: string;
-  complianceNotes: string[];
-  demoMode: boolean;
-};
-
-export type Track = {
-  id: string;
+export type SearchTrack = {
+  videoId: string;
   title: string;
   artist: string;
   album: string;
   durationSeconds: number;
-  genre: string;
-  energy: number;
-  mood: string;
-  source: string;
+  thumbnailUrl: string;
 };
 
-export type Playlist = {
-  id: string;
-  name: string;
-  description: string;
-  trackIds: string[];
-  tracks: Track[];
-};
+export type TrackSource = "guest" | "fallback" | "autoplay";
 
-export type Program = {
+export type QueueTrack = {
   id: string;
+  videoId: string;
   title: string;
-  host: string;
-  description: string;
-  color: string;
-  defaultPlaylistId: string;
+  artist: string;
+  thumbnailUrl: string;
+  durationSeconds: number;
+  addedBy: string;
+  votes: string[];
+  priority: number;
+  addedAt: string;
+  source: TrackSource;
 };
 
-export type ScheduleBlock = {
-  id: string;
-  days: string[];
-  start: string;
-  end: string;
-  programId: string;
-  playlistId: string;
-  program: Program;
-  playlist: Playlist;
-};
-
-export type Schedule = {
-  date: string;
-  day: string;
-  blocks: ScheduleBlock[];
-};
-
-export type NowPlaying = {
-  stationId: string;
-  generatedAt: string;
-  streamUrl: string;
-  demoMode: boolean;
-  track: Track;
-  nextTrack: Track;
+export type PlaybackState = {
+  isPlaying: boolean;
   progressSeconds: number;
   durationSeconds: number;
-  startedAt: string;
-  endsAt: string;
-};
-
-export type PartyRequestStatus = "suggested" | "queued" | "skipped" | "played" | "rejected";
-
-export type PartyRequest = {
-  id: string;
-  title: string;
-  artist: string;
-  requestedBy: string;
-  note: string;
-  status: PartyRequestStatus;
-  createdAt: string;
+  volume: number;
   updatedAt: string;
-  position: number;
+  lastTvPingAt: string | null;
+  tvConnected: boolean;
 };
 
-export type PartyUpNextItem = {
-  id: string;
-  title: string;
-  artist: string;
-  requestedBy?: string;
-  source: "party" | "azuracast";
-  position: number;
+export type JukeboxSnapshot = {
+  revision: number;
+  publicUrl: string;
+  currentTrack: QueueTrack | null;
+  queue: QueueTrack[];
+  history: QueueTrack[];
+  fallbackPlaylist: {
+    title: string;
+    url: string;
+    totalTracks: number;
+  } | null;
+  playback: PlaybackState;
 };
 
-export type PartySnapshot = {
-  upNext: PartyUpNextItem[];
-  queue: PartyRequest[];
-  suggestions: PartyRequest[];
-  recent: PartyRequest[];
-  canControlAzuraCast: boolean;
-  adminEnabled: boolean;
+export type JukeboxCommand = {
+  type: "play" | "pause" | "skip" | "volume" | "seek";
+  value?: number;
+  trackId?: string;
 };
 
-export type BootstrapPayload = {
-  station: Station;
-  nowPlaying: NowPlaying;
-  party: PartySnapshot;
-  schedule: Schedule;
-  programs: Program[];
-  playlists: Playlist[];
-};
-
-export type PartyPayload = {
-  nowPlaying: NowPlaying;
-  party: PartySnapshot;
+export type EnqueueResult = {
+  status: "playing" | "queued" | "upvoted";
+  track: QueueTrack;
+  snapshot: JukeboxSnapshot;
 };

@@ -1,676 +1,1375 @@
 import {
-  ArrowDown,
-  ArrowLeft,
   ArrowUp,
   Check,
-  Disc3,
-  Headphones,
-  Lock,
-  LogOut,
+  Flame,
+  ListMusic,
+  ListStart,
+  Maximize2,
+  Minimize2,
+  Music2,
   Pause,
   Play,
   Plus,
+  QrCode,
   Radio,
-  RefreshCw,
-  RotateCcw,
-  Send,
-  ShieldCheck,
+  Search,
+  Settings2,
+  SkipBack,
   SkipForward,
   Trash2,
+  Tv,
   Volume2,
   X
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import QRCode from "qrcode";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  addSuggestion,
-  approveSuggestion,
-  clearParty,
-  getBootstrap,
-  getParty,
-  sendListenerEvent,
-  skipLiveTrack,
-  updateQueueItem,
-  verifyAdminPin
+  clearFallbackPlaylist,
+  clearQueue,
+  connectEvents,
+  controlPlayer,
+  enqueueTrack,
+  getGuestName,
+  getState,
+  getVoterId,
+  notifyTrackEnded,
+  queueAction,
+  searchTracks,
+  sendTvHeartbeat,
+  setFallbackPlaylist,
+  setGuestName,
+  toggleVote
 } from "./api";
-import type { BootstrapPayload, NowPlaying, PartySnapshot, Station } from "./types";
+import type { JukeboxCommand, JukeboxSnapshot, QueueTrack, SearchTrack } from "./types";
 
-type AppRoute = "party" | "admin";
+type AppRoute = "remote" | "tv";
 
-type SuggestionForm = {
-  title: string;
-  artist: string;
-  requestedBy: string;
-  note: string;
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        element: HTMLElement | string,
+        options: {
+          videoId: string;
+          playerVars?: Record<string, string | number>;
+          events?: {
+            onReady?: (event: { target: YtPlayerInstance }) => void;
+            onStateChange?: (event: { data: number; target: YtPlayerInstance }) => void;
+            onError?: () => void;
+          };
+        }
+      ) => YtPlayerInstance;
+      PlayerState?: {
+        ENDED: number;
+        PLAYING: number;
+        PAUSED: number;
+      };
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+type YtPlayerInstance = {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  setVolume: (volume: number) => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  destroy: () => void;
 };
 
-const initialForm: SuggestionForm = {
-  title: "",
-  artist: "",
-  requestedBy: "",
-  note: ""
-};
+function getRouteFromLocation(): AppRoute {
+  const path = window.location.pathname.toLowerCase();
+  if (path === "/tv" || path.startsWith("/tv/")) {
+    return "tv";
+  }
+  return "remote";
+}
+
+function formatSeconds(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds || 0));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function sourceBadgeLabel(track: QueueTrack): string {
+  if (track.source === "autoplay") {
+    return "Autoplay";
+  }
+  if (track.source === "fallback") {
+    return track.addedBy || "Playlist";
+  }
+  return `Pedido por ${track.addedBy || "Convidado"}`;
+}
 
 export function App() {
-  const [route, setRoute] = useState<AppRoute>(() => getInitialRoute());
+  const [route, setRoute] = useState<AppRoute>(() => getRouteFromLocation());
 
   useEffect(() => {
-    const handlePopState = () => setRoute(getInitialRoute());
-    window.addEventListener("popstate", handlePopState);
+    if (window.location.pathname === "/admin") {
+      window.history.replaceState(null, "", "/");
+    }
 
-    return () => window.removeEventListener("popstate", handlePopState);
+    const onPopState = () => setRoute(getRouteFromLocation());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  function navigate(nextRoute: AppRoute) {
-    const path = nextRoute === "admin" ? "/admin" : "/";
-    window.history.pushState(null, "", path);
-    setRoute(nextRoute);
+  function navigate(next: AppRoute) {
+    const targetPath = next === "tv" ? "/tv" : "/";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+    setRoute(next);
   }
 
-  if (route === "admin") {
-    return <AdminPage onNavigateHome={() => navigate("party")} />;
+  if (route === "tv") {
+    return <TvStagePage onNavigateRemote={() => navigate("remote")} />;
   }
 
-  return <PartyPage onNavigateAdmin={() => navigate("admin")} />;
+  return <PartyRemotePage onNavigateTv={() => navigate("tv")} />;
 }
 
-function PartyPage({ onNavigateAdmin }: { onNavigateAdmin: () => void }) {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [station, setStation] = useState<Station | null>(null);
-  const [nowPlaying, setNowPlaying] = useState<NowPlaying | null>(null);
-  const [party, setParty] = useState<PartySnapshot | null>(null);
-  const [form, setForm] = useState<SuggestionForm>(initialForm);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [playing, setPlaying] = useState(false);
-  const [volume, setVolume] = useState(0.82);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const streamUrl = nowPlaying?.streamUrl || station?.streamUrl || station?.fallbackStreamUrl || "";
-  const progress = nowPlaying
-    ? Math.min(100, Math.max(0, (nowPlaying.progressSeconds / nowPlaying.durationSeconds) * 100))
-    : 0;
-  const queuedCount = party?.queue.length ?? 0;
-  const pendingCount = party?.suggestions.length ?? 0;
-  const deckBars = useMemo(() => Array.from({ length: 24 }, (_, index) => 18 + ((index * 17) % 70)), []);
+function QrCodeBox({ url, size = 220 }: { url: string; size?: number }) {
+  const [svgMarkup, setSvgMarkup] = useState<string>("");
 
   useEffect(() => {
-    void loadBootstrap();
-  }, []);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      void refreshParty(false);
-    }, 7000);
-
-    return () => window.clearInterval(id);
-  }, []);
-
-  useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.volume = volume;
-    }
-  }, [volume]);
-
-  async function loadBootstrap() {
-    setRefreshing(true);
-    setError(null);
-
-    try {
-      const payload: BootstrapPayload = await getBootstrap();
-      setStation(payload.station);
-      setNowPlaying(payload.nowPlaying);
-      setParty(payload.party);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Falha ao carregar a festa.");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }
-
-  async function refreshParty(showSpinner = true) {
-    if (showSpinner) {
-      setRefreshing(true);
-    }
-
-    try {
-      const payload = await getParty();
-      setNowPlaying(payload.nowPlaying);
-      setParty(payload.party);
-    } catch {
-      // Keep the current party state during transient network drops.
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
-  async function togglePlayback() {
-    if (!audioRef.current || !streamUrl) {
-      return;
-    }
-
-    if (playing) {
-      audioRef.current.pause();
-      setPlaying(false);
-      void sendListenerEvent("pause", { trackId: nowPlaying?.track.id }).catch(() => undefined);
-      return;
-    }
-
-    try {
-      await audioRef.current.play();
-      setPlaying(true);
-      void sendListenerEvent("play", { trackId: nowPlaying?.track.id }).catch(() => undefined);
-    } catch {
-      setError("Nao consegui tocar o stream neste dispositivo.");
-    }
-  }
-
-  async function submitSuggestion(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    setNotice(null);
-
-    try {
-      await addSuggestion(form);
-      setForm({
-        ...initialForm,
-        requestedBy: form.requestedBy
-      });
-      setNotice("Pedido enviado para o admin.");
-      await refreshParty(false);
-    } catch {
-      setError("Preenche pelo menos o nome da musica.");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <div className="party-shell">
-      <audio ref={audioRef} src={streamUrl || undefined} preload="none" />
-
-      <header className="party-header">
-        <Brand eyebrow="House Party Radio" title={station?.name ?? "Radium"} />
-
-        <div className="header-actions">
-          <button className="ghost-button" type="button" onClick={() => void refreshParty()} disabled={refreshing}>
-            <RefreshCw size={18} className={refreshing ? "spin" : undefined} />
-            Sync
-          </button>
-          <button className="icon-button" type="button" onClick={onNavigateAdmin} aria-label="Admin">
-            <Lock size={18} />
-          </button>
-        </div>
-      </header>
-
-      <main className="party-grid">
-        <section className="deck-hero">
-          <img src="/assets/radium-deck.png" alt="" />
-          <div className="deck-overlay">
-            <div className="live-chip">
-              <Radio size={16} />
-              {streamUrl ? "Local stream" : "Offline"}
-            </div>
-
-            <div className="now-card">
-              <p className="kicker">Now playing</p>
-              <h2>{nowPlaying?.track.title ?? "A ligar ao deck"}</h2>
-              <p>{nowPlaying?.track.artist || "Radium"}</p>
-              <div className="progress-bar">
-                <span style={{ width: `${progress}%` }} />
-              </div>
-              <div className="time-row">
-                <span>{formatSeconds(nowPlaying?.progressSeconds ?? 0)}</span>
-                <span>{formatSeconds(nowPlaying?.durationSeconds ?? 0)}</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section className="control-surface">
-          <div className="transport-row">
-            <button
-              className="play-button"
-              type="button"
-              onClick={() => void togglePlayback()}
-              disabled={!streamUrl || loading}
-              aria-label={playing ? "Pausar" : "Tocar"}
-            >
-              {playing ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" />}
-            </button>
-            <label className="volume-control">
-              <Volume2 size={18} />
-              <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={volume}
-                onChange={(event) => setVolume(Number(event.target.value))}
-                aria-label="Volume"
-              />
-            </label>
-          </div>
-
-          <div className="deck-meter" aria-hidden="true">
-            {deckBars.map((height, index) => (
-              <span key={index} style={{ height: `${height}%` }} />
-            ))}
-          </div>
-
-          <div className="deck-stats">
-            <Stat label="Fila social" value={String(queuedCount)} />
-            <Stat label="Pedidos" value={String(pendingCount)} />
-            <Stat label="Controlo" value={party?.canControlAzuraCast ? "API" : "Local"} />
-          </div>
-        </section>
-
-        <section className="panel up-next-panel">
-          <PanelHeading icon={<Headphones size={18} />} title="Proximas 5" />
-          <UpNextList party={party} />
-        </section>
-
-        <section className="panel request-panel">
-          <PanelHeading icon={<Plus size={18} />} title="Pedir musica" />
-          <form className="request-form" onSubmit={(event) => void submitSuggestion(event)}>
-            <input
-              value={form.title}
-              onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))}
-              placeholder="Musica"
-              maxLength={120}
-              required
-            />
-            <input
-              value={form.artist}
-              onChange={(event) => setForm((current) => ({ ...current, artist: event.target.value }))}
-              placeholder="Artista"
-              maxLength={120}
-            />
-            <input
-              value={form.requestedBy}
-              onChange={(event) => setForm((current) => ({ ...current, requestedBy: event.target.value }))}
-              placeholder="O teu nome"
-              maxLength={80}
-            />
-            <button className="primary-button" type="submit" disabled={submitting}>
-              <Send size={18} />
-              Enviar
-            </button>
-          </form>
-          {notice ? <p className="notice-line">{notice}</p> : null}
-          {error ? <p className="error-line">{error}</p> : null}
-        </section>
-      </main>
-    </div>
-  );
-}
-
-function AdminPage({ onNavigateHome }: { onNavigateHome: () => void }) {
-  const [station, setStation] = useState<Station | null>(null);
-  const [nowPlaying, setNowPlaying] = useState<NowPlaying | null>(null);
-  const [party, setParty] = useState<PartySnapshot | null>(null);
-  const [adminPin, setAdminPin] = useState(() => window.localStorage.getItem("radium_admin_pin") ?? "");
-  const [verified, setVerified] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (adminPin) {
-      void verifyPin(adminPin, false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!verified) {
-      return undefined;
-    }
-
-    void loadAdminData();
-    const id = window.setInterval(() => {
-      void loadAdminData(false);
-    }, 7000);
-
-    return () => window.clearInterval(id);
-  }, [verified]);
-
-  async function verifyPin(pin: string, showErrors = true) {
-    setChecking(true);
-    setError(null);
-
-    try {
-      await verifyAdminPin(pin);
-      window.localStorage.setItem("radium_admin_pin", pin);
-      setVerified(true);
-      setNotice("Admin ativo.");
-    } catch {
-      setVerified(false);
-      if (showErrors) {
-        setError("Codigo invalido.");
+    let active = true;
+    QRCode.toString(url, {
+      type: "svg",
+      margin: 1,
+      width: size,
+      color: {
+        dark: "#11100f",
+        light: "#ffffff"
       }
-    } finally {
-      setChecking(false);
-    }
-  }
+    })
+      .then((svg) => {
+        if (active) {
+          setSvgMarkup(svg);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setSvgMarkup("");
+        }
+      });
 
-  async function submitLogin(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    await verifyPin(adminPin);
-  }
-
-  async function loadAdminData(showSpinner = true) {
-    if (showSpinner) {
-      setRefreshing(true);
-    }
-
-    try {
-      const payload = await getBootstrap();
-      setStation(payload.station);
-      setNowPlaying(payload.nowPlaying);
-      setParty(payload.party);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Falha ao carregar admin.");
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
-  async function runAdminAction(action: () => Promise<unknown>, success: string) {
-    setError(null);
-    setNotice(null);
-
-    try {
-      await action();
-      setNotice(success);
-      await loadAdminData(false);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Acao admin falhou.");
-    }
-  }
-
-  function logout() {
-    window.localStorage.removeItem("radium_admin_pin");
-    setAdminPin("");
-    setVerified(false);
-    setNotice(null);
-    setError(null);
-  }
-
-  if (!verified) {
-    return (
-      <div className="party-shell admin-shell">
-        <header className="party-header">
-          <Brand eyebrow="Radium" title="Admin deck" />
-          <button className="ghost-button" type="button" onClick={onNavigateHome}>
-            <ArrowLeft size={18} />
-            Voltar
-          </button>
-        </header>
-
-        <main className="admin-login-wrap">
-          <section className="panel admin-login-panel">
-            <PanelHeading icon={<ShieldCheck size={18} />} title="Codigo admin" />
-            <form className="request-form" onSubmit={(event) => void submitLogin(event)}>
-              <input
-                value={adminPin}
-                onChange={(event) => setAdminPin(event.target.value)}
-                placeholder="Codigo"
-                type="password"
-                inputMode="numeric"
-                autoFocus
-              />
-              <button className="primary-button" type="submit" disabled={checking}>
-                <Lock size={18} />
-                Entrar
-              </button>
-            </form>
-            {error ? <p className="error-line">{error}</p> : null}
-          </section>
-        </main>
-      </div>
-    );
-  }
+    return () => {
+      active = false;
+    };
+  }, [url, size]);
 
   return (
-    <div className="party-shell admin-shell">
-      <header className="party-header">
-        <Brand eyebrow="Radium" title="Admin deck" />
-
-        <div className="header-actions">
-          <button className="ghost-button" type="button" onClick={onNavigateHome}>
-            <ArrowLeft size={18} />
-            Publico
-          </button>
-          <button className="ghost-button" type="button" onClick={() => void loadAdminData()} disabled={refreshing}>
-            <RefreshCw size={18} className={refreshing ? "spin" : undefined} />
-            Sync
-          </button>
-          <button className="icon-button" type="button" onClick={logout} aria-label="Sair">
-            <LogOut size={18} />
-          </button>
-        </div>
-      </header>
-
-      <main className="admin-page-grid">
-        <section className="panel admin-live-panel">
-          <PanelHeading icon={<Radio size={18} />} title="Live" />
-          <div className="admin-live-track">
-            <p className="kicker">Now playing</p>
-            <h2>{nowPlaying?.track.title ?? station?.name ?? "Radium"}</h2>
-            <p>{nowPlaying?.track.artist ?? "Radium"}</p>
-          </div>
-          <div className="deck-stats">
-            <Stat label="Pedidos" value={String(party?.suggestions.length ?? 0)} />
-            <Stat label="Fila social" value={String(party?.queue.length ?? 0)} />
-            <Stat label="AzuraCast" value={party?.canControlAzuraCast ? "API" : "Local"} />
-          </div>
-          <div className="admin-actions">
-            <button
-              className="danger-button"
-              type="button"
-              onClick={() => void runAdminAction(() => skipLiveTrack(adminPin), "Skip enviado ao AzuraCast.")}
-            >
-              <SkipForward size={17} />
-              Skip live
-            </button>
-            <button
-              className="ghost-button"
-              type="button"
-              onClick={() => void runAdminAction(() => clearParty(adminPin), "Fila de festa limpa.")}
-            >
-              <RotateCcw size={17} />
-              Limpar
-            </button>
-          </div>
-          {notice ? <p className="notice-line">{notice}</p> : null}
-          {error ? <p className="error-line">{error}</p> : null}
-        </section>
-
-        <section className="panel">
-          <PanelHeading icon={<Headphones size={18} />} title="Proximas 5" />
-          <UpNextList party={party} />
-        </section>
-
-        <section className="panel admin-list-panel">
-          <PanelHeading icon={<Plus size={18} />} title="Pedidos novos" />
-          {(party?.suggestions ?? []).length > 0 ? (
-            party?.suggestions.map((request) => (
-              <AdminRequestRow
-                key={request.id}
-                title={request.title}
-                subtitle={`${request.artist} - ${request.requestedBy}`}
-                actions={
-                  <>
-                    <button
-                      type="button"
-                      title="Aprovar"
-                      onClick={() =>
-                        void runAdminAction(() => approveSuggestion(request.id, adminPin), "Pedido entrou na fila social.")
-                      }
-                    >
-                      <Check size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Rejeitar"
-                      onClick={() =>
-                        void runAdminAction(() => updateQueueItem(request.id, "reject", adminPin), "Pedido rejeitado.")
-                      }
-                    >
-                      <X size={16} />
-                    </button>
-                  </>
-                }
-              />
-            ))
-          ) : (
-            <p className="empty-state">Sem pedidos novos.</p>
-          )}
-        </section>
-
-        <section className="panel admin-list-panel">
-          <PanelHeading icon={<Disc3 size={18} />} title="Fila social" />
-          {(party?.queue ?? []).length > 0 ? (
-            party?.queue.map((item) => (
-              <AdminRequestRow
-                key={item.id}
-                title={item.title}
-                subtitle={`${item.artist}${item.requestedBy ? ` - ${item.requestedBy}` : ""}`}
-                actions={
-                  <>
-                    <button
-                      type="button"
-                      title="Subir"
-                      onClick={() => void runAdminAction(() => updateQueueItem(item.id, "up", adminPin), "Fila atualizada.")}
-                    >
-                      <ArrowUp size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Descer"
-                      onClick={() =>
-                        void runAdminAction(() => updateQueueItem(item.id, "down", adminPin), "Fila atualizada.")
-                      }
-                    >
-                      <ArrowDown size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Marcar como tocada"
-                      onClick={() =>
-                        void runAdminAction(() => updateQueueItem(item.id, "played", adminPin), "Marcado como tocado.")
-                      }
-                    >
-                      <Check size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Remover"
-                      onClick={() => void runAdminAction(() => updateQueueItem(item.id, "skip", adminPin), "Pedido removido.")}
-                    >
-                      <Trash2 size={16} />
-                    </button>
-                  </>
-                }
-              />
-            ))
-          ) : (
-            <p className="empty-state">A fila social esta vazia.</p>
-          )}
-        </section>
-      </main>
-    </div>
-  );
-}
-
-function Brand({ eyebrow, title }: { eyebrow: string; title: string }) {
-  return (
-    <div className="party-brand">
-      <span className="brand-disc">
-        <Disc3 size={25} />
-      </span>
-      <div>
-        <p>{eyebrow}</p>
-        <h1>{title}</h1>
-      </div>
-    </div>
-  );
-}
-
-function UpNextList({ party }: { party: PartySnapshot | null }) {
-  return (
-    <div className="up-next-list">
-      {(party?.upNext ?? []).length > 0 ? (
-        party?.upNext.map((item, index) => (
-          <article className="queue-row" key={`${item.source}-${item.id}-${index}`}>
-            <span className="queue-index">{index + 1}</span>
-            <div>
-              <h3>{item.title}</h3>
-              <p>
-                {item.artist}
-                {item.requestedBy ? ` - pedido por ${item.requestedBy}` : ""}
-              </p>
-            </div>
-            <span className={`source-pill source-${item.source}`}>{item.source === "party" ? "pedido" : "auto"}</span>
-          </article>
-        ))
+    <div className="qr-frame" style={{ width: size, height: size }}>
+      {svgMarkup ? (
+        <div
+          className="qr-svg"
+          dangerouslySetInnerHTML={{ __html: svgMarkup }}
+          aria-label={`QR code para ${url}`}
+        />
       ) : (
-        <p className="empty-state">Ainda nao ha fila. Pede a primeira musica.</p>
+        <span className="qr-fallback">{url}</span>
       )}
     </div>
   );
 }
 
-function PanelHeading({ icon, title }: { icon: ReactNode; title: string }) {
+function PartyRemotePage({ onNavigateTv }: { onNavigateTv: () => void }) {
+  const voterId = useMemo(() => getVoterId(), []);
+  const [snapshot, setSnapshot] = useState<JukeboxSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [guestName, setGuestNameState] = useState(() => getGuestName());
+  const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [results, setResults] = useState<SearchTrack[]>([]);
+  const [addedFeedback, setAddedFeedback] = useState<Record<string, string>>({});
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+  const [localProgress, setLocalProgress] = useState(0);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [playlistUrl, setPlaylistUrl] = useState("");
+  const [savingPlaylist, setSavingPlaylist] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getState()
+      .then((data) => {
+        if (active) {
+          setSnapshot(data);
+          setLocalProgress(data.playback.progressSeconds);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : "Erro ao ligar ao servidor.");
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+        }
+      });
+
+    const disconnect = connectEvents((next) => {
+      setSnapshot(next);
+      setLocalProgress(next.playback.progressSeconds);
+      setVolumeDraft(null);
+      setError(null);
+    });
+
+    return () => {
+      active = false;
+      disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!snapshot?.currentTrack || !snapshot.playback.isPlaying) {
+      return;
+    }
+
+    const duration =
+      snapshot.playback.durationSeconds || snapshot.currentTrack.durationSeconds || 0;
+
+    const timer = window.setInterval(() => {
+      setLocalProgress((prev) => {
+        const next = prev + 1;
+        return duration > 0 ? Math.min(duration, next) : next;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    snapshot?.currentTrack?.id,
+    snapshot?.playback.isPlaying,
+    snapshot?.playback.durationSeconds,
+    snapshot?.playback.progressSeconds
+  ]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setResults([]);
+      setSearching(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearching(true);
+    const timeoutId = window.setTimeout(() => {
+      void searchTracks(trimmed)
+        .then((res) => {
+          if (!cancelled) {
+            setResults(res.tracks);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setError("Pesquisa indisponível neste momento.");
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setSearching(false);
+          }
+        });
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
+  }, [query]);
+
+  useEffect(() => {
+    if (!toast) {
+      return;
+    }
+    const id = window.setTimeout(() => setToast(null), 2800);
+    return () => window.clearTimeout(id);
+  }, [toast]);
+
+  const currentTrack = snapshot?.currentTrack ?? null;
+  const durationSeconds =
+    snapshot?.playback.durationSeconds || currentTrack?.durationSeconds || 0;
+  const progressRatio =
+    durationSeconds > 0 ? Math.min(100, Math.max(0, (localProgress / durationSeconds) * 100)) : 0;
+  const displayVolume = volumeDraft ?? snapshot?.playback.volume ?? 0.85;
+  const publicUrl = snapshot?.publicUrl || window.location.origin;
+
+  function updateGuestName(value: string) {
+    setGuestNameState(value);
+    setGuestName(value);
+  }
+
+  async function handleAddTrack(track: SearchTrack, playNext = false) {
+    setBusyAction(track.videoId);
+    setError(null);
+
+    try {
+      const result = await enqueueTrack({
+        track,
+        addedBy: guestName,
+        playNext
+      });
+      setSnapshot(result.snapshot);
+      const label =
+        result.status === "playing"
+          ? "A tocar agora"
+          : result.status === "upvoted"
+            ? "Voto adicionado"
+            : playNext
+              ? "Vai tocar a seguir"
+              : "Na fila";
+      setAddedFeedback((prev) => ({ ...prev, [track.videoId]: label }));
+      setToast(`${track.title} — ${label}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível adicionar a música.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handlePlayerControl(
+    action: "play" | "pause" | "toggle" | "skip" | "previous" | "volume" | "seek",
+    value?: number
+  ) {
+    setError(null);
+    try {
+      const next = await controlPlayer(action, value);
+      setSnapshot(next);
+      setLocalProgress(next.playback.progressSeconds);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Falha ao controlar o player.");
+    }
+  }
+
+  async function handleVote(id: string) {
+    try {
+      const next = await toggleVote(id);
+      setSnapshot(next);
+    } catch {
+      // Ignore transient vote conflict.
+    }
+  }
+
+  async function handleQueueAction(id: string, action: "top" | "up" | "down" | "remove") {
+    try {
+      const next = await queueAction(id, action);
+      setSnapshot(next);
+    } catch {
+      // Ignore if item already advanced.
+    }
+  }
+
+  async function handleSavePlaylist(event: React.FormEvent) {
+    event.preventDefault();
+    if (!playlistUrl.trim()) {
+      return;
+    }
+
+    setSavingPlaylist(true);
+    setError(null);
+
+    try {
+      const next = await setFallbackPlaylist(playlistUrl);
+      setSnapshot(next);
+      setPlaylistUrl("");
+      setToast(`Playlist "${next.fallbackPlaylist?.title}" ligada!`);
+      setOptionsOpen(false);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Não deu para carregar a playlist (${err.message}).`
+          : "URL de playlist inválido."
+      );
+    } finally {
+      setSavingPlaylist(false);
+    }
+  }
+
+  async function handleClearPlaylist() {
+    setSavingPlaylist(true);
+    try {
+      const next = await clearFallbackPlaylist();
+      setSnapshot(next);
+      setToast("Playlist de fundo removida.");
+    } finally {
+      setSavingPlaylist(false);
+    }
+  }
+
+  async function handleClearQueue() {
+    const next = await clearQueue();
+    setSnapshot(next);
+    setToast("Fila limpa.");
+    setOptionsOpen(false);
+  }
+
   return (
-    <div className="panel-heading">
-      {icon}
-      <h2>{title}</h2>
+    <div className="remote-shell">
+      <header className="remote-header">
+        <div className="brand-block">
+          <span className="brand-badge" aria-hidden="true">
+            <Radio size={20} />
+          </span>
+          <div>
+            <p className="brand-eyebrow">House Party</p>
+            <h1>Radium</h1>
+          </div>
+        </div>
+
+        <div className="header-tools">
+          <button
+            type="button"
+            className={`tv-pill ${snapshot?.playback.tvConnected ? "is-online" : ""}`}
+            onClick={onNavigateTv}
+            title="Abrir ecrã principal da TV"
+          >
+            <Tv size={15} />
+            <span>{snapshot?.playback.tvConnected ? "TV ligada" : "Ecrã TV"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="icon-pill"
+            onClick={() => setQrOpen(true)}
+            aria-label="Mostrar QR Code"
+            title="QR Code da festa"
+          >
+            <QrCode size={18} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-pill"
+            onClick={() => setOptionsOpen(true)}
+            aria-label="Playlist e opções"
+            title="Playlist de fundo e opções"
+          >
+            <Settings2 size={18} />
+          </button>
+        </div>
+      </header>
+
+      {toast ? <div className="toast-banner">{toast}</div> : null}
+      {error ? <div className="error-banner">{error}</div> : null}
+
+      <main className="remote-main">
+        <section className="now-playing-card">
+          {currentTrack ? (
+            <>
+              <div className="now-top">
+                <img
+                  className="now-cover"
+                  src={currentTrack.thumbnailUrl}
+                  alt={currentTrack.title}
+                />
+                <div className="now-meta">
+                  <div className="now-chip-row">
+                    <span className={`live-dot ${snapshot?.playback.isPlaying ? "playing" : ""}`} />
+                    <span>{snapshot?.playback.isPlaying ? "A tocar na TV" : "Em pausa"}</span>
+                  </div>
+                  <h2>{currentTrack.title}</h2>
+                  <p className="now-artist">{currentTrack.artist}</p>
+                  <p className="now-requester">{sourceBadgeLabel(currentTrack)}</p>
+                </div>
+              </div>
+
+              <div className="progress-wrap">
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${progressRatio}%` }} />
+                </div>
+                <div className="progress-times">
+                  <span>{formatSeconds(localProgress)}</span>
+                  <span>{durationSeconds > 0 ? formatSeconds(durationSeconds) : "--:--"}</span>
+                </div>
+              </div>
+
+              <div className="player-controls-row">
+                <div className="transport-buttons">
+                  <button
+                    type="button"
+                    className="ctrl-btn"
+                    onClick={() => void handlePlayerControl("previous")}
+                    aria-label="Música anterior"
+                  >
+                    <SkipBack size={20} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ctrl-btn ctrl-play"
+                    onClick={() => void handlePlayerControl("toggle")}
+                    aria-label={snapshot?.playback.isPlaying ? "Pausar" : "Tocar"}
+                  >
+                    {snapshot?.playback.isPlaying ? (
+                      <Pause size={22} fill="currentColor" />
+                    ) : (
+                      <Play size={22} fill="currentColor" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="ctrl-btn"
+                    onClick={() => void handlePlayerControl("skip")}
+                    aria-label="Próxima música"
+                  >
+                    <SkipForward size={20} />
+                  </button>
+                </div>
+
+                <label className="volume-slider-wrap">
+                  <Volume2 size={17} />
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.02"
+                    value={displayVolume}
+                    onChange={(event) => {
+                      const val = Number(event.target.value);
+                      setVolumeDraft(val);
+                    }}
+                    onMouseUp={() => {
+                      if (volumeDraft !== null) {
+                        void handlePlayerControl("volume", volumeDraft);
+                      }
+                    }}
+                    onTouchEnd={() => {
+                      if (volumeDraft !== null) {
+                        void handlePlayerControl("volume", volumeDraft);
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (volumeDraft !== null) {
+                        void handlePlayerControl("volume", volumeDraft);
+                      }
+                    }}
+                    aria-label="Volume da TV"
+                  />
+                </label>
+              </div>
+            </>
+          ) : (
+            <div className="now-empty">
+              <Music2 size={28} />
+              <div>
+                <h2>{loading ? "A ligar à festa..." : "Nenhuma música a tocar"}</h2>
+                <p>Pesquisa uma música abaixo para abrir a pista na TV.</p>
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="search-card">
+          <div className="search-input-box">
+            <Search size={19} className="search-icon" />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Pesquisar música ou artista..."
+              autoComplete="off"
+              aria-label="Pesquisar música ou artista"
+            />
+            {query ? (
+              <button
+                type="button"
+                className="clear-search-btn"
+                onClick={() => {
+                  setQuery("");
+                  setResults([]);
+                }}
+                aria-label="Limpar pesquisa"
+              >
+                <X size={16} />
+              </button>
+            ) : null}
+          </div>
+
+          <label className="guest-name-bar">
+            <span>O teu nome:</span>
+            <input
+              type="text"
+              value={guestName}
+              onChange={(event) => updateGuestName(event.target.value)}
+              placeholder="Convidado (opcional)"
+              maxLength={40}
+            />
+          </label>
+
+          {searching ? <p className="search-status">A procurar no YouTube Music...</p> : null}
+
+          {results.length > 0 ? (
+            <div className="results-list">
+              {results.map((track) => {
+                const feedback = addedFeedback[track.videoId];
+                const isBusy = busyAction === track.videoId;
+                return (
+                  <div className="track-row" key={track.videoId}>
+                    <img
+                      className="track-thumb"
+                      src={track.thumbnailUrl}
+                      alt=""
+                      loading="lazy"
+                    />
+                    <div className="track-info">
+                      <strong>{track.title}</strong>
+                      <span>
+                        {track.artist}
+                        {track.durationSeconds > 0
+                          ? ` • ${formatSeconds(track.durationSeconds)}`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="track-actions">
+                      <button
+                        type="button"
+                        className="next-btn"
+                        disabled={isBusy}
+                        onClick={() => void handleAddTrack(track, true)}
+                        title="Tocar logo a seguir"
+                        aria-label="Tocar logo a seguir"
+                      >
+                        <ListStart size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`add-btn ${feedback ? "is-added" : ""}`}
+                        disabled={isBusy}
+                        onClick={() => void handleAddTrack(track, false)}
+                      >
+                        {feedback ? <Check size={16} /> : <Plus size={16} />}
+                        <span>{feedback || "Pedir"}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : query.trim().length >= 2 && !searching ? (
+            <p className="search-status">Sem resultados para "{query.trim()}".</p>
+          ) : null}
+        </section>
+
+        <section className="queue-card">
+          <div className="section-head">
+            <div className="section-title">
+              <ListMusic size={18} />
+              <h3>A seguir</h3>
+            </div>
+            <span className="count-pill">{snapshot?.queue.length ?? 0}</span>
+          </div>
+
+          {snapshot && snapshot.queue.length > 0 ? (
+            <div className="queue-list">
+              {snapshot.queue.map((item, index) => {
+                const voted = item.votes.includes(voterId);
+                return (
+                  <div className="queue-item" key={item.id}>
+                    <span className="queue-index">{index + 1}</span>
+                    <img
+                      className="track-thumb"
+                      src={item.thumbnailUrl}
+                      alt=""
+                      loading="lazy"
+                    />
+                    <div className="track-info">
+                      <strong>{item.title}</strong>
+                      <span>
+                        {item.artist} • {item.addedBy}
+                      </span>
+                    </div>
+                    <div className="queue-item-actions">
+                      <button
+                        type="button"
+                        className={`vote-btn ${voted ? "is-voted" : ""}`}
+                        onClick={() => void handleVote(item.id)}
+                        title="Votar para subir na fila"
+                      >
+                        <Flame size={15} />
+                        <span>{item.votes.length}</span>
+                      </button>
+                      {index > 0 ? (
+                        <button
+                          type="button"
+                          className="mini-icon-btn"
+                          onClick={() => void handleQueueAction(item.id, "up")}
+                          title="Subir na fila"
+                          aria-label="Subir na fila"
+                        >
+                          <ArrowUp size={15} />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="mini-icon-btn is-danger"
+                        onClick={() => void handleQueueAction(item.id, "remove")}
+                        title="Remover da fila"
+                        aria-label="Remover da fila"
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="queue-empty">
+              <p>A fila está vazia.</p>
+              <span>
+                {snapshot?.fallbackPlaylist
+                  ? `Quando a música acabar, continua a playlist "${snapshot.fallbackPlaylist.title}".`
+                  : "Quando acabar, o Radium escolhe automaticamente uma faixa parecida."}
+              </span>
+            </div>
+          )}
+        </section>
+      </main>
+
+      {qrOpen ? (
+        <div className="modal-backdrop" onClick={() => setQrOpen(false)}>
+          <div className="modal-card" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Partilhar festa</h3>
+              <button type="button" className="icon-pill" onClick={() => setQrOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-qr-body">
+              <QrCodeBox url={publicUrl} size={230} />
+              <p>Aponta a câmara do telemóvel (no mesmo Wi-Fi) para pedir músicas:</p>
+              <code className="url-code">{publicUrl}</code>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {optionsOpen ? (
+        <div className="modal-backdrop" onClick={() => setOptionsOpen(false)}>
+          <div className="modal-card" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Opções da festa</h3>
+              <button type="button" className="icon-pill" onClick={() => setOptionsOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="modal-section">
+                <h4>Playlist de fundo (YouTube / YouTube Music)</h4>
+                <p className="muted-copy">
+                  Toca automaticamente sempre que não houver pedidos na fila.
+                </p>
+
+                {snapshot?.fallbackPlaylist ? (
+                  <div className="active-playlist-box">
+                    <div>
+                      <strong>{snapshot.fallbackPlaylist.title}</strong>
+                      <span>{snapshot.fallbackPlaylist.totalTracks} músicas carregadas</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost-danger-btn"
+                      disabled={savingPlaylist}
+                      onClick={() => void handleClearPlaylist()}
+                    >
+                      Remover
+                    </button>
+                  </div>
+                ) : null}
+
+                <form className="playlist-form" onSubmit={(event) => void handleSavePlaylist(event)}>
+                  <input
+                    type="url"
+                    value={playlistUrl}
+                    onChange={(event) => setPlaylistUrl(event.target.value)}
+                    placeholder="https://music.youtube.com/playlist?list=..."
+                    required
+                  />
+                  <button type="submit" className="primary-pill-btn" disabled={savingPlaylist}>
+                    {savingPlaylist ? "A carregar..." : "Usar playlist"}
+                  </button>
+                </form>
+              </div>
+
+              <div className="modal-section modal-actions-row">
+                <button type="button" className="secondary-pill-btn" onClick={onNavigateTv}>
+                  <Tv size={16} />
+                  Abrir modo TV (/tv)
+                </button>
+                <button
+                  type="button"
+                  className="ghost-danger-btn"
+                  onClick={() => void handleClearQueue()}
+                  disabled={!snapshot?.queue.length}
+                >
+                  <Trash2 size={16} />
+                  Limpar fila
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="stat">
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
-  );
-}
+function TvStagePage({ onNavigateRemote }: { onNavigateRemote: () => void }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YtPlayerInstance | null>(null);
+  const endedSentForIdRef = useRef<string | null>(null);
+  const snapshotRef = useRef<JukeboxSnapshot | null>(null);
 
-function AdminRequestRow({
-  title,
-  subtitle,
-  actions
-}: {
-  title: string;
-  subtitle: string;
-  actions: ReactNode;
-}) {
+  const [snapshot, setSnapshot] = useState<JukeboxSnapshot | null>(null);
+  const [started, setStarted] = useState(false);
+  const [useYoutubeFallback, setUseYoutubeFallback] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  snapshotRef.current = snapshot;
+  const currentTrack = snapshot?.currentTrack ?? null;
+  const publicUrl = snapshot?.publicUrl || window.location.origin;
+
+  const triggerTrackEnded = useCallback((trackId: string) => {
+    if (endedSentForIdRef.current === trackId) {
+      return;
+    }
+    endedSentForIdRef.current = trackId;
+    void notifyTrackEnded(trackId)
+      .then((next) => setSnapshot(next))
+      .catch(() => {
+        endedSentForIdRef.current = null;
+      });
+  }, []);
+
+  const handleCommand = useCallback((command: JukeboxCommand) => {
+    const audio = audioRef.current;
+    const ytPlayer = ytPlayerRef.current;
+
+    if (command.type === "volume" && typeof command.value === "number") {
+      if (audio) {
+        audio.volume = command.value;
+      }
+      ytPlayer?.setVolume(Math.round(command.value * 100));
+      return;
+    }
+
+    if (command.type === "seek" && typeof command.value === "number") {
+      if (audio && !useYoutubeFallback) {
+        audio.currentTime = command.value;
+      }
+      ytPlayer?.seekTo(command.value, true);
+      setProgress(command.value);
+      return;
+    }
+
+    if (command.type === "play") {
+      if (useYoutubeFallback) {
+        ytPlayer?.playVideo();
+      } else {
+        void audio?.play().catch(() => undefined);
+      }
+      return;
+    }
+
+    if (command.type === "pause") {
+      if (useYoutubeFallback) {
+        ytPlayer?.pauseVideo();
+      } else {
+        audio?.pause();
+      }
+    }
+  }, [useYoutubeFallback]);
+
+  useEffect(() => {
+    let active = true;
+    void getState()
+      .then((data) => {
+        if (active) {
+          setSnapshot(data);
+        }
+      })
+      .catch(() => undefined);
+
+    const disconnect = connectEvents(
+      (next) => {
+        setSnapshot(next);
+      },
+      (cmd) => {
+        handleCommand(cmd);
+      }
+    );
+
+    return () => {
+      active = false;
+      disconnect();
+    };
+  }, [handleCommand]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  // Reset fallback mode whenever track changes.
+  useEffect(() => {
+    endedSentForIdRef.current = null;
+    setUseYoutubeFallback(false);
+    setStatusNotice(null);
+    setProgress(0);
+    setDuration(currentTrack?.durationSeconds ?? 0);
+  }, [currentTrack?.id]);
+
+  // Primary HTML5 <audio> playback synchronization.
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !started || !currentTrack || useYoutubeFallback) {
+      return;
+    }
+
+    const expectedSrc = `${window.location.origin}/api/stream/${currentTrack.videoId}`;
+    if (audio.src !== expectedSrc) {
+      audio.src = expectedSrc;
+      audio.load();
+    }
+
+    audio.volume = snapshot?.playback.volume ?? 0.85;
+
+    if (snapshot?.playback.isPlaying) {
+      void audio.play().catch(() => undefined);
+    } else {
+      audio.pause();
+    }
+  }, [
+    started,
+    currentTrack?.id,
+    currentTrack?.videoId,
+    snapshot?.playback.isPlaying,
+    snapshot?.playback.volume,
+    useYoutubeFallback
+  ]);
+
+  // Fallback YouTube IFrame Player if direct audio stream fails for a track.
+  useEffect(() => {
+    if (!started || !currentTrack || !useYoutubeFallback || !ytContainerRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    let watchdogTimer: number | null = null;
+    let pollTimer: number | null = null;
+
+    const mountPlayer = () => {
+      if (cancelled || !window.YT?.Player || !ytContainerRef.current) {
+        return;
+      }
+
+      ytPlayerRef.current?.destroy();
+      ytContainerRef.current.innerHTML = "";
+
+      const targetEl = document.createElement("div");
+      ytContainerRef.current.appendChild(targetEl);
+
+      watchdogTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          setStatusNotice("Faixa indisponível, a passar para a próxima...");
+          triggerTrackEnded(currentTrack.id);
+        }
+      }, 10_000);
+
+      ytPlayerRef.current = new window.YT.Player(targetEl, {
+        videoId: currentTrack.videoId,
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          rel: 0,
+          modestbranding: 1,
+          playsinline: 1
+        },
+        events: {
+          onReady: (event) => {
+            if (cancelled) {
+              return;
+            }
+            const vol = Math.round((snapshotRef.current?.playback.volume ?? 0.85) * 100);
+            event.target.setVolume(vol);
+            if (snapshotRef.current?.playback.isPlaying) {
+              event.target.playVideo();
+            } else {
+              event.target.pauseVideo();
+            }
+            pollTimer = window.setInterval(() => {
+              if (cancelled || !ytPlayerRef.current) {
+                return;
+              }
+              const curr = ytPlayerRef.current.getCurrentTime() || 0;
+              const dur = ytPlayerRef.current.getDuration() || currentTrack.durationSeconds || 0;
+              setProgress(curr);
+              if (dur > 0) {
+                setDuration(dur);
+              }
+            }, 500);
+          },
+          onStateChange: (event) => {
+            if (cancelled) {
+              return;
+            }
+            if (event.data === window.YT?.PlayerState?.PLAYING && watchdogTimer !== null) {
+              window.clearTimeout(watchdogTimer);
+              watchdogTimer = null;
+              setStatusNotice(null);
+            }
+            if (event.data === window.YT?.PlayerState?.ENDED) {
+              triggerTrackEnded(currentTrack.id);
+            }
+          },
+          onError: () => {
+            if (!cancelled) {
+              setStatusNotice("Faixa bloqueada ou indisponível, a saltar...");
+              triggerTrackEnded(currentTrack.id);
+            }
+          }
+        }
+      });
+    };
+
+    if (window.YT?.Player) {
+      mountPlayer();
+    } else {
+      window.onYouTubeIframeAPIReady = mountPlayer;
+      if (!document.querySelector('script[src*="youtube.com/iframe_api"]')) {
+        const script = document.createElement("script");
+        script.src = "https://www.youtube.com/iframe_api";
+        script.async = true;
+        document.body.appendChild(script);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
+      ytPlayerRef.current?.destroy();
+      ytPlayerRef.current = null;
+    };
+  }, [started, currentTrack?.id, currentTrack?.videoId, useYoutubeFallback, triggerTrackEnded]);
+
+  // Heartbeat to server every 2s while TV stage is open.
+  useEffect(() => {
+    if (!started) {
+      return;
+    }
+
+    const sendPing = () => {
+      const snap = snapshotRef.current;
+      const track = snap?.currentTrack;
+      const audio = audioRef.current;
+      const currentProgress =
+        !useYoutubeFallback && audio && Number.isFinite(audio.currentTime)
+          ? audio.currentTime
+          : progress;
+      const currentDuration =
+        !useYoutubeFallback && audio && Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : duration || track?.durationSeconds || 0;
+
+      void sendTvHeartbeat({
+        trackId: track?.id,
+        isPlaying: Boolean(snap?.playback.isPlaying),
+        progressSeconds: currentProgress,
+        durationSeconds: currentDuration
+      }).catch(() => undefined);
+    };
+
+    sendPing();
+    const id = window.setInterval(sendPing, 2000);
+    return () => window.clearInterval(id);
+  }, [started, progress, duration, useYoutubeFallback]);
+
+  async function startPartyTv() {
+    setStarted(true);
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: "screen") => Promise<unknown> };
+      };
+      await nav.wakeLock?.request("screen");
+    } catch {
+      // Wake Lock is optional on older TV browsers.
+    }
+
+    const audio = audioRef.current;
+    if (audio && currentTrack) {
+      audio.src = `${window.location.origin}/api/stream/${currentTrack.videoId}`;
+      audio.volume = snapshot?.playback.volume ?? 0.85;
+      void audio.play().catch(() => undefined);
+    }
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial on TV browsers.
+    }
+  }
+
+  const effectiveDuration = duration || currentTrack?.durationSeconds || 0;
+  const progressPct =
+    effectiveDuration > 0
+      ? Math.min(100, Math.max(0, (progress / effectiveDuration) * 100))
+      : 0;
+
   return (
-    <article className="admin-row">
-      <div>
-        <h4>{title}</h4>
-        <p>{subtitle}</p>
+    <div className="tv-stage">
+      {currentTrack ? (
+        <div
+          className="tv-backdrop"
+          style={{ backgroundImage: `url(${currentTrack.thumbnailUrl})` }}
+          aria-hidden="true"
+        />
+      ) : null}
+      <div className="tv-scrim" aria-hidden="true" />
+
+      <audio
+        ref={audioRef}
+        preload="auto"
+        onTimeUpdate={(event) => {
+          const el = event.currentTarget;
+          setProgress(el.currentTime || 0);
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setDuration(el.duration);
+          }
+        }}
+        onEnded={() => {
+          if (currentTrack) {
+            triggerTrackEnded(currentTrack.id);
+          }
+        }}
+        onError={() => {
+          if (started && currentTrack && !useYoutubeFallback) {
+            setStatusNotice("A usar player YouTube alternativo para esta faixa...");
+            setUseYoutubeFallback(true);
+          }
+        }}
+      />
+
+      {!started ? (
+        <div className="tv-start-overlay">
+          <div className="tv-start-box">
+            <span className="brand-badge tv-badge">
+              <Radio size={28} />
+            </span>
+            <h1>Radium Party TV</h1>
+            <p>
+              Clica abaixo para ativar o áudio sem anúncios nesta TV e mostrar o QR Code aos
+              convidados.
+            </p>
+            <button type="button" className="tv-start-btn" onClick={() => void startPartyTv()}>
+              <Play size={22} fill="currentColor" />
+              <span>Iniciar Festa na TV</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="tv-grid">
+        <section className="tv-main-pane">
+          <header className="tv-top-bar">
+            <div className="tv-brand-pill">
+              <Radio size={18} />
+              <span>RADIUM</span>
+            </div>
+
+            <div className="tv-status-group">
+              <span className={`tv-state-pill ${snapshot?.playback.isPlaying ? "is-playing" : ""}`}>
+                {snapshot?.playback.isPlaying ? "A TOCAR" : currentTrack ? "EM PAUSA" : "À ESPERA"}
+              </span>
+              <button type="button" className="tv-ghost-btn" onClick={onNavigateRemote}>
+                Modo Comando
+              </button>
+            </div>
+          </header>
+
+          <div className="tv-hero-center">
+            {currentTrack ? (
+              <>
+                <div className="tv-artwork-wrap">
+                  {useYoutubeFallback ? (
+                    <div ref={ytContainerRef} className="tv-yt-fallback" />
+                  ) : (
+                    <img
+                      className="tv-artwork"
+                      src={currentTrack.thumbnailUrl}
+                      alt={currentTrack.title}
+                    />
+                  )}
+                </div>
+
+                <div className="tv-track-details">
+                  <p className="tv-requester-chip">{sourceBadgeLabel(currentTrack)}</p>
+                  <h2>{currentTrack.title}</h2>
+                  <p className="tv-artist">{currentTrack.artist}</p>
+                  {statusNotice ? <p className="tv-notice">{statusNotice}</p> : null}
+                </div>
+
+                <div className="tv-progress-block">
+                  <div className="tv-progress-bar">
+                    <div className="tv-progress-fill" style={{ width: `${progressPct}%` }} />
+                  </div>
+                  <div className="tv-time-labels">
+                    <span>{formatSeconds(progress)}</span>
+                    <span>{effectiveDuration > 0 ? formatSeconds(effectiveDuration) : "--:--"}</span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="tv-waiting">
+                <Music2 size={56} />
+                <h2>Pista pronta!</h2>
+                <p>Lê o QR Code ao lado para escolheres a primeira música da noite.</p>
+              </div>
+            )}
+          </div>
+
+          <footer className="tv-controls-bar">
+            <div className="tv-transport">
+              <button
+                type="button"
+                className="tv-ctrl-btn"
+                onClick={() => void controlPlayer("previous")}
+                aria-label="Anterior"
+              >
+                <SkipBack size={20} />
+              </button>
+              <button
+                type="button"
+                className="tv-ctrl-btn is-primary"
+                onClick={() => void controlPlayer("toggle")}
+                aria-label={snapshot?.playback.isPlaying ? "Pausar" : "Tocar"}
+              >
+                {snapshot?.playback.isPlaying ? (
+                  <Pause size={22} fill="currentColor" />
+                ) : (
+                  <Play size={22} fill="currentColor" />
+                )}
+              </button>
+              <button
+                type="button"
+                className="tv-ctrl-btn"
+                onClick={() => void controlPlayer("skip")}
+                aria-label="Próxima"
+              >
+                <SkipForward size={20} />
+              </button>
+            </div>
+
+            <div className="tv-right-controls">
+              <label className="tv-volume">
+                <Volume2 size={18} />
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.02"
+                  value={snapshot?.playback.volume ?? 0.85}
+                  onChange={(event) => {
+                    void controlPlayer("volume", Number(event.target.value));
+                  }}
+                  aria-label="Volume"
+                />
+              </label>
+
+              <button
+                type="button"
+                className="tv-ctrl-btn"
+                onClick={() => void toggleFullscreen()}
+                aria-label={isFullscreen ? "Sair de ecrã inteiro" : "Ecrã inteiro"}
+              >
+                {isFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+              </button>
+            </div>
+          </footer>
+        </section>
+
+        <aside className="tv-side-pane">
+          <div className="tv-qr-card">
+            <QrCodeBox url={publicUrl} size={204} />
+            <div className="tv-qr-copy">
+              <strong>Lê o QR para pedir músicas</strong>
+              <span>Liga-te ao Wi-Fi da casa e adiciona faixas à fila</span>
+              <code>{publicUrl}</code>
+            </div>
+          </div>
+
+          <div className="tv-queue-card">
+            <div className="tv-queue-head">
+              <h3>A seguir</h3>
+              <span>{snapshot?.queue.length ?? 0} na fila</span>
+            </div>
+
+            {snapshot && snapshot.queue.length > 0 ? (
+              <div className="tv-queue-list">
+                {snapshot.queue.slice(0, 5).map((item, idx) => (
+                  <div className="tv-queue-row" key={item.id}>
+                    <span className="tv-q-num">{idx + 1}</span>
+                    <img className="tv-q-thumb" src={item.thumbnailUrl} alt="" />
+                    <div className="tv-q-info">
+                      <strong>{item.title}</strong>
+                      <span>
+                        {item.artist} • {item.addedBy}
+                      </span>
+                    </div>
+                    {item.votes.length > 0 ? (
+                      <span className="tv-q-votes">
+                        <Flame size={14} />
+                        {item.votes.length}
+                      </span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="tv-queue-empty">
+                <p>Sem pedidos na fila ainda.</p>
+                <span>
+                  {snapshot?.fallbackPlaylist
+                    ? `Playlist de fundo: ${snapshot.fallbackPlaylist.title}`
+                    : "Autoplay ativo entre pedidos."}
+                </span>
+              </div>
+            )}
+          </div>
+        </aside>
       </div>
-      <div className="mini-actions">{actions}</div>
-    </article>
+    </div>
   );
-}
-
-function formatSeconds(seconds: number) {
-  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
-  const minutes = Math.floor(safeSeconds / 60);
-  const remainder = safeSeconds % 60;
-  return `${minutes}:${String(remainder).padStart(2, "0")}`;
-}
-
-function getInitialRoute(): AppRoute {
-  return window.location.pathname.startsWith("/admin") ? "admin" : "party";
 }

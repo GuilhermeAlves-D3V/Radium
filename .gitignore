@@ -7,5 +7,6 @@ dist/
 .radium-logs/
 apps/api/data/listener-events.jsonl
 apps/api/data/party-queue.json
+apps/api/data/jukebox-state.json
 .DS_Store
 Thumbs.db
